@@ -435,6 +435,27 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await http_client.aclose()
 
+    async def test_refusals_tell_the_caller_why(self):
+        # A refusal used to reach the client as a bare "Error executing tool <name>".
+        flow = await self._grant()
+        http_client, client = self._mcp(flow["tokens"]["access_token"])
+        try:
+            async with client:
+                refused = await client.call_tool("memory_search", {"query": "banana", "wing": "personal"})
+                self.assertTrue(refused.is_error)
+                text = refused.content[0].text
+                self.assertIn("not available to this connection", text)
+                self.assertIn("climatecentral", text)
+                secret = "syt_" + "a" * 40
+                guarded = await client.call_tool("memory_add", {
+                    "wing": "climatecentral", "room": "facts", "source": "refusal test",
+                    "content": f"The token is {secret} and should never be stored."})
+                self.assertTrue(guarded.is_error)
+                self.assertIn("credential", guarded.content[0].text.lower())
+                self.assertNotIn(secret, guarded.content[0].text)
+        finally:
+            await http_client.aclose()
+
     async def test_scoped_writes_stay_inside_and_are_labelled(self):
         flow = await self._grant()
         http_client, client = self._mcp(flow["tokens"]["access_token"])

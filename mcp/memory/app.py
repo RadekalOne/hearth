@@ -1012,6 +1012,10 @@ def search_drawers(query: str, wing: str | None, room: str | None,
                    until: str | None = None) -> dict:
     if not query or not query.strip():
         raise ValueError("search query is required")
+    if wing:
+        # Refuse an out-of-scope wing here, by name, so the caller is told why. Left to
+        # _where below, the refusal would be reported as a search outage.
+        _require_visible_wing(wing)
     requested = max(1, min(limit, 50))
     excluded_classes = []
     if not room and not include_diaries:
@@ -1607,6 +1611,50 @@ mcp = MCPServer(
     "hearth-memory",
     instructions=SERVER_INSTRUCTIONS,
 )
+
+
+def _readable_refusals(register):
+    """Let a tool's deliberate refusal reach the caller with its reason.
+
+    Tools refuse bad input, out-of-scope wings, forged authors and secret-shaped content
+    by raising ValueError or PermissionError with a message written for the caller (those
+    messages name the rule and the field, never a rejected secret value). The SDK treats
+    any exception other than ToolError as a crash and tells the client only "Error
+    executing tool <name>", so an agent could not tell why it was refused. Re-raise those
+    two as ToolError. Anything else is still a crash and keeps its text on the server.
+    The undecorated function stays bound to its module name for direct callers.
+    """
+    import functools
+    import inspect
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    def tool(*args, **kwargs):
+        add = register(*args, **kwargs)
+
+        def decorate(fn):
+            if inspect.iscoroutinefunction(fn):
+                @functools.wraps(fn)
+                async def wrapper(*a, **kw):
+                    try:
+                        return await fn(*a, **kw)
+                    except (ValueError, PermissionError) as err:
+                        raise ToolError(str(err)) from err
+            else:
+                @functools.wraps(fn)
+                def wrapper(*a, **kw):
+                    try:
+                        return fn(*a, **kw)
+                    except (ValueError, PermissionError) as err:
+                        raise ToolError(str(err)) from err
+            add(wrapper)
+            return fn
+
+        return decorate
+
+    return tool
+
+
+mcp.tool = _readable_refusals(mcp.tool)
 
 
 def _commons_require(write=False):

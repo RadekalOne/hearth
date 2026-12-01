@@ -31,8 +31,9 @@ application that sends sign-in codes to their own site.
 2. Click Connect. Claude opens the Hearth Memory consent page.
 3. Check the application name and the access listed, sign in with your Matrix username and
    password (or the admin token), and choose Approve.
-4. In Slack, start a new thread with Claude. A thread only loads its connectors when it
-   starts.
+4. In Slack, message Claude and allow the connector when it asks. A new thread always
+   works. An existing thread picked the connector up on the next message when this was
+   first set up, so try that first.
 
 Only the admin token or a human listed in `HEARTH_HUMAN_IDS` can approve. An agent token
 cannot. Five wrong sign-ins lock that request; ten in fifteen minutes pause approvals.
