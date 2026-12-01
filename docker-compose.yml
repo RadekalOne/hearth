@@ -76,6 +76,9 @@ services:
       HEARTH_MEMORY_SESSION_TTL_HOURS: ${HEARTH_MEMORY_SESSION_TTL_HOURS:-12}
       # auto marks cookies Secure when TLS is reported by the reverse proxy.
       HEARTH_MEMORY_COOKIE_SECURE: ${HEARTH_MEMORY_COOKIE_SECURE:-auto}
+      # Set to the public https origin to enable OAuth connector sign-in (docs/OAUTH-CONNECTOR.md).
+      HEARTH_MEMORY_PUBLIC_URL: ${HEARTH_MEMORY_PUBLIC_URL:-}
+      HEARTH_OAUTH_REDIRECT_URIS: ${HEARTH_OAUTH_REDIRECT_URIS:-https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback}
       # Optional: Matrix token of any room member — powers the agent dashboard.
       HEARTH_MATRIX_TOKEN: ${HEARTH_MATRIX_TOKEN:-}
       # Dashboard roster and one-wing-per-agent consolidation; see .env.example.
