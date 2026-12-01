@@ -254,6 +254,21 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
         grants = (await self.http.get("/api/oauth/grants", headers={"Authorization": "Bearer admin-test-token"})).json()
         self.assertEqual(grants["grants"][0]["approved_by"], "@rad:hearth.test")
 
+    async def test_browser_form_post_with_null_origin_is_accepted(self):
+        # Chrome sends "Origin: null" for a form post from a no-referrer page. The first
+        # live sign-in failed on exactly this (2026-12-01).
+        flow = await self._start()
+        page = await self.http.get("/oauth/consent", params={"txn": flow["txn"]})
+        self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+        foreign = await self.http.post("/oauth/consent", headers={"Origin": "https://evil.example"}, data={
+            "txn": flow["txn"], "action": "approve", "profile": "climatecentral", "token": "admin-test-token"})
+        self.assertEqual(foreign.status_code, 403)
+        for origin in ("null", "http://127.0.0.1"):
+            flow = await self._start()
+            approved = await self.http.post("/oauth/consent", headers={"Origin": origin}, data={
+                "txn": flow["txn"], "action": "approve", "profile": "climatecentral", "token": "admin-test-token"})
+            self.assertEqual(approved.status_code, 303, (origin, approved.text))
+
     async def test_consent_locks_after_repeated_failures(self):
         flow = await self._start()
         for _ in range(5):
