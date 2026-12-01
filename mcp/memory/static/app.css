@@ -327,3 +327,10 @@ button.small.secondary { background: transparent; color: var(--accent); border: 
 .work-reason textarea { width: 100%; }
 .maintenance-nav { display: flex; flex-wrap: wrap; gap: .6rem 1rem; margin: 0 0 1rem; }
 .maintenance-link { white-space: nowrap; }
+
+/* OAuth connector consent page (/oauth/consent): plain server-rendered form, no script. */
+.oauth-consent { max-width: 36rem; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.5; }
+.oauth-consent fieldset { margin: 1.25rem 0; padding: 1rem; }
+.oauth-consent label { display: block; margin: 0.5rem 0; }
+.oauth-consent input:not([type="radio"]) { display: block; width: 100%; margin-top: 0.25rem; padding: 0.5rem; }
+.oauth-consent button { padding: 0.6rem 1.2rem; margin-right: 0.5rem; }

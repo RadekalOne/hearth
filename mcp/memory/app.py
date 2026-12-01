@@ -92,6 +92,19 @@ _reviewers = importlib.util.module_from_spec(_reviewer_spec)
 _reviewer_spec.loader.exec_module(_reviewers)
 reviewer_store = _reviewers.ReviewerStore(os.path.join(DATA_DIR, 'reviewers.sqlite3'))
 CURRENT_AUTH: ContextVar = ContextVar('hearth_typed_auth', default=None)
+# OAuth connector grants (oauth.py) authenticate as an agent principal *plus* a scope
+# profile: an allowlist of wings and tools. None means an unscoped credential.
+CURRENT_SCOPE: ContextVar = ContextVar('hearth_oauth_scope', default=None)
+_oauth_spec = importlib.util.spec_from_file_location('hearth_oauth', os.path.join(os.path.dirname(__file__), 'oauth.py'))
+_oauth = importlib.util.module_from_spec(_oauth_spec)
+_oauth_spec.loader.exec_module(_oauth)
+# OAuth is off unless the public https origin is configured and bearer auth is on.
+OAUTH_PUBLIC_URL = _oauth.public_url_from_env() if ADMIN_TOKEN else ""
+oauth_provider = _oauth.HearthOAuthProvider(
+    _oauth.OAuthStore(os.path.join(DATA_DIR, 'oauth.sqlite3')),
+    _oauth.Profiles(os.path.join(DATA_DIR, 'oauth-profiles.json')),
+    OAUTH_PUBLIC_URL, _oauth.redirect_uris_from_env(),
+) if OAUTH_PUBLIC_URL else None
 
 CURRENT_PRINCIPAL: ContextVar[str] = ContextVar("hearth_memory_principal", default="anonymous")
 MEMORY_WRITE_LOCK = threading.RLock()
@@ -239,10 +252,13 @@ def _secure_cookie(request: Request) -> bool:
 def _secure_response(response, path: str):
     # The dashboard ships its script and styles as separate static files, so no
     # 'unsafe-inline' is needed for either directive.
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-    )
+    # A route may set a stricter, route-specific policy (the OAuth consent page must be
+    # allowed to redirect its form post back to the connector's callback).
+    if "Content-Security-Policy" not in response.headers:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+            "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -264,8 +280,13 @@ def _now() -> str:
 def _where(wing: str | None = None, room: str | None = None,
            excluded_classes: list[str] | None = None) -> dict | None:
     clauses = []
+    scope = CURRENT_SCOPE.get()
     if wing:
+        _require_visible_wing(wing)
         clauses.append({"wing": wing})
+    elif scope is not None:
+        # Every drawer query for a scoped connection is confined to its wings here.
+        clauses.append({"wing": {"$in": sorted(scope.wings)}})
     if room:
         clauses.append({"room": room})
     elif excluded_classes:
@@ -435,6 +456,19 @@ def _principal() -> str:
     return CURRENT_PRINCIPAL.get()
 
 
+def _wing_visible(wing) -> bool:
+    """False only for a scoped OAuth connection looking outside its wing allowlist."""
+    scope = CURRENT_SCOPE.get()
+    return scope is None or scope.wing_visible(wing)
+
+
+def _require_visible_wing(wing: str) -> None:
+    if not _wing_visible(wing):
+        raise ValueError(
+            f"wing '{wing}' is not available to this connection; allowed wings: "
+            + ", ".join(sorted(CURRENT_SCOPE.get().wings)))
+
+
 def _author(reported_by: str) -> tuple[str, str]:
     """Return authenticated author plus an optional caller-reported surface.
 
@@ -443,6 +477,10 @@ def _author(reported_by: str) -> tuple[str, str]:
     """
     principal = _principal()
     reported = (reported_by or "").strip()
+    scope = CURRENT_SCOPE.get()
+    if scope is not None:
+        # The surface of a scoped connection is fixed by its profile, never self-reported.
+        return principal, scope.surface
     if principal not in {"anonymous", "admin"}:
         surface = reported if reported not in {"", "agent", principal} else ""
         return principal, surface
@@ -502,12 +540,14 @@ def add_drawer(wing: str, room: str, content: str, added_by: str,
         raise ValueError("wing and room are required")
     if not content or not content.strip():
         raise ValueError("memory content is required")
+    _require_visible_wing(wing)
     _reject_credential_shapes(content=content, source=source or "")
     supersedes = (supersedes or "").strip()
     old_meta = None
     if supersedes:
         got = drawers.get(ids=[supersedes], include=["metadatas"])
-        if not got["ids"]:
+        # A drawer outside the connection's scope is reported exactly like a missing one.
+        if not got["ids"] or not _wing_visible(got["metadatas"][0].get("wing")):
             raise ValueError(f"supersedes target {supersedes} not found")
         old_meta = got["metadatas"][0]
         if old_meta.get("superseded_by"):
@@ -644,6 +684,7 @@ def get_drawers(drawer_ids: list[str]) -> dict:
             "source_status": "missing" if _is_placeholder_source(m.get("source", "")) else "provided",
             "age_hours": _age_hours(m.get("created_at"))}
         for i, d, m in zip(got["ids"], got["documents"], got["metadatas"])
+        if _wing_visible(m.get("wing"))
     }
     return {
         "drawers": [found[i] for i in ids if i in found],
@@ -919,6 +960,8 @@ def _exact_matches(query: str, wing: str | None, room: str | None,
         for drawer_id, doc, meta in zip(got["ids"], got["documents"], got["metadatas"]):
             if drawer_id in seen:
                 continue
+            if not _wing_visible(meta.get("wing")):
+                continue
             if wing and meta.get("wing") != wing:
                 continue
             if room and meta.get("room") != room:
@@ -1004,6 +1047,8 @@ def search_drawers(query: str, wing: str | None, room: str | None,
         if drawer_id in seen:
             continue
         meta = res["metadatas"][0][i]
+        if not _wing_visible(meta.get("wing")):
+            continue
         record_class = meta.get("record_class") or _classify(meta)
         if not room and record_class == "diary" and not include_diaries:
             continue
@@ -1053,6 +1098,9 @@ def search_drawers(query: str, wing: str | None, room: str | None,
 def status() -> dict:
     rows = _all_metadata()
     total = drawers.count()
+    if CURRENT_SCOPE.get() is not None:
+        rows = [(i, m) for i, m in rows if _wing_visible(m.get("wing"))]
+        total = len(rows)
     wings: dict[str, int] = {}
     rooms: dict[str, int] = {}
     hierarchy: dict[str, dict[str, int]] = {}
@@ -1128,6 +1176,16 @@ PROTOCOL = (
     "7) If a drawer you wrote proves wrong, memory_retract it with the reason so peers "
     "stop retrieving it; bulk imports, superseded and retracted drawers are hidden from "
     "default search."
+)
+
+SCOPED_PROTOCOL = (
+    "This is a limited connection to Hearth Memory. It can see and add to the wings listed "
+    "under `connection.wings` and nothing else; the rest of the memory is not visible from "
+    "here, so an empty search result does not mean a fact is absent from Hearth. "
+    "Search with memory_search before answering about people, projects, decisions or prior "
+    "work. Save durable facts, decisions, lessons and outcomes with memory_add into one of "
+    "the listed wings, with a real source. Diaries, checkpoints, relays, the work board and "
+    "retraction are not available on this connection. Never store secrets."
 )
 
 SERVER_INSTRUCTIONS = (
@@ -1404,6 +1462,22 @@ def resolve_relay(relay_id: str, agent: str, outcome: str) -> dict:
 def bootstrap(agent: str = "", surface: str = "", project: str = "",
               compact: bool = False) -> dict:
     snapshot = status()
+    scope = CURRENT_SCOPE.get()
+    if scope is not None:
+        # A scoped connector gets identity, its limits and the scoped map only: no
+        # checkpoints, relay inbox, attention requests or coordination state.
+        return {
+            "service": {"name": "hearth-memory", "version": APP_VERSION,
+                        "build_commit": BUILD_COMMIT, "schema_version": SCHEMA_VERSION,
+                        "agent_spec_version": AGENT_SPEC_VERSION},
+            "authenticated_as": _principal(),
+            "now": _now(),
+            "connection": scope.describe(),
+            "protocol": SCOPED_PROTOCOL,
+            "palace": {"total_drawers": snapshot["total_drawers"],
+                       "classes": snapshot["classes"],
+                       "hierarchy": snapshot["hierarchy"]},
+        }
     result = {
         "service": {
             "name": "hearth-memory",
@@ -1661,6 +1735,10 @@ def journal_correction_create(entry_id: str, status: str, explanation: str, sour
 @mcp.tool(annotations=READ_ONLY_TOOL)
 def memory_status() -> dict:
     """Palace overview: drawer counts by wing and room, plus the memory protocol."""
+    scope = CURRENT_SCOPE.get()
+    if scope is not None:
+        return {**status(), "authenticated_as": _principal(), "connection": scope.describe(),
+                "protocol": SCOPED_PROTOCOL}
     return {
         **status(),
         "service": {
@@ -1734,6 +1812,8 @@ def memory_add(wing: str, room: str, content: str, added_by: str = "agent",
             got = drawers.get(ids=[drawer_id], include=["metadatas"])
             if got["ids"]:
                 meta = got["metadatas"][0]
+                if not _wing_visible(meta.get("wing")):
+                    raise ValueError("idempotency_key was already used with a different payload")
                 if meta.get("request_fingerprint") != fingerprint:
                     raise ValueError("idempotency_key was already used with a different payload")
                 if meta.get("supersedes"):
@@ -1826,7 +1906,7 @@ def memory_search(query: str, wing: str = "", room: str = "", limit: int = 5,
 
 def _drawer_detail(drawer_id: str) -> dict | None:
     got = drawers.get(ids=[drawer_id], include=["documents", "metadatas"])
-    if not got["ids"]:
+    if not got["ids"] or not _wing_visible(got["metadatas"][0].get("wing")):
         return None
     meta = got["metadatas"][0]
     result = {
@@ -1994,6 +2074,37 @@ async def reviewer_mcp_policy(ctx, call_next):
 
 mcp.middleware.append(reviewer_mcp_policy)
 
+
+def _empty_listing(result, key):
+    if isinstance(result, dict):
+        result[key] = []
+    elif hasattr(result, key):
+        setattr(result, key, [])
+
+
+async def oauth_scope_mcp_policy(ctx, call_next):
+    """Default-deny for scoped OAuth connections: only the profile's tools exist."""
+    scope = CURRENT_SCOPE.get()
+    if scope is None:
+        return await call_next(ctx)
+    if not scope.method_allowed(ctx.method, ctx.params):
+        raise PermissionError('this connection is not permitted to do that')
+    result = await call_next(ctx)
+    if ctx.method == 'tools/list':
+        if isinstance(result, dict):
+            result['tools'] = [t for t in result.get('tools', []) if (t.get('name') if isinstance(t, dict) else t.name) in scope.tools]
+        elif hasattr(result, 'tools'):
+            result.tools = [t for t in result.tools if t.name in scope.tools]
+    elif ctx.method == 'resources/list':
+        _empty_listing(result, 'resources')
+    elif ctx.method == 'resources/templates/list':
+        _empty_listing(result, 'resourceTemplates')
+    elif ctx.method == 'prompts/list':
+        _empty_listing(result, 'prompts')
+    return result
+
+mcp.middleware.append(oauth_scope_mcp_policy)
+
 mcp_app = mcp.streamable_http_app(
     stateless_http=True,
     json_response=True,
@@ -2029,6 +2140,7 @@ async def require_token(request: Request, call_next):
         return _secure_response(JSONResponse({'error':'authentication required'},status_code=401),request.url.path)
     browser_principal = session_principal(request)
     principal = browser_principal or "anonymous"
+    scope = None
     if reviewer and (bearer(request) or not request.url.path.startswith('/mcp')):
         principal = reviewer.principal
         if request.url.path.startswith('/api/'):
@@ -2052,15 +2164,35 @@ async def require_token(request: Request, call_next):
         principal = token_principal(bearer(request)) or (
             browser_principal if request.url.path.startswith("/api/") else ""
         )
+        on_mcp = request.url.path.startswith("/mcp")
+        if not principal and on_mcp and oauth_provider is not None:
+            # OAuth connector tokens work on /mcp only, never on the REST API.
+            granted = oauth_provider.verify(bearer(request))
+            if granted and granted["profile"].principal in _roster():
+                scope = granted["profile"]
+                principal = scope.principal
+                if request.method != 'POST':
+                    return _secure_response(JSONResponse({'error':'method not allowed for this connection'},status_code=403),request.url.path)
+                try:
+                    message = await request.json()
+                    allowed = isinstance(message,dict) and isinstance(message.get('params') or {},dict) and scope.method_allowed(message.get('method'),message.get('params'))
+                except (ValueError,TypeError): allowed = False
+                if not allowed:
+                    return _secure_response(JSONResponse({'error':'this connection is not permitted to do that'},status_code=403),request.url.path)
         if not principal:
+            challenge = "Bearer"
+            if on_mcp and oauth_provider is not None:
+                challenge = f'Bearer resource_metadata="{OAUTH_PUBLIC_URL}/.well-known/oauth-protected-resource/mcp"'
             return _secure_response(JSONResponse({"error": "authentication required"},status_code=401,
-                headers={"WWW-Authenticate": "Bearer"}),request.url.path)
+                headers={"WWW-Authenticate": challenge}),request.url.path)
     auth_context = reviewer if principal == getattr(reviewer, 'principal', None) else None
     auth_token = CURRENT_AUTH.set(auth_context)
     context_token = CURRENT_PRINCIPAL.set(principal)
+    scope_token = CURRENT_SCOPE.set(scope)
     try:
         response = await call_next(request)
     finally:
+        CURRENT_SCOPE.reset(scope_token)
         CURRENT_PRINCIPAL.reset(context_token)
         CURRENT_AUTH.reset(auth_token)
     return _secure_response(response, request.url.path)
@@ -2193,6 +2325,40 @@ def auth_status():
     }
 
 
+async def _matrix_password_principal(username: str, password: str) -> str:
+    """Return the MXID proven by a Matrix password login, or "" when it is refused."""
+    principal = ""
+    payload = {
+        "type": "m.login.password",
+        "identifier": {"type": "m.id.user", "user": username},
+        "password": password,
+        "refresh_token": False,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"{HOMESERVER_URL.rstrip('/')}/_matrix/client/v3/login",
+                json=payload,
+            )
+            if response.status_code == 200:
+                result = response.json()
+                principal = str(result.get("user_id", "")).strip()
+                access_token = str(result.get("access_token", ""))
+                # The dashboard needs only proof of the password login. Revoke the
+                # temporary Matrix access token immediately instead of retaining it.
+                if principal and access_token:
+                    try:
+                        await client.post(
+                            f"{HOMESERVER_URL.rstrip('/')}/_matrix/client/v3/logout",
+                            headers={"Authorization": f"Bearer {access_token}"},
+                        )
+                    except httpx.HTTPError:
+                        pass
+    except httpx.HTTPError as err:
+        raise HTTPException(503, "Matrix authentication is temporarily unavailable") from err
+    return principal
+
+
 @app.post("/api/auth/login")
 async def dashboard_login(request: Request):
     if not _same_origin(request):
@@ -2225,34 +2391,7 @@ async def dashboard_login(request: Request):
     elif username and password:
         if not HOMESERVER_URL:
             raise HTTPException(503, "Matrix login is not configured")
-        payload = {
-            "type": "m.login.password",
-            "identifier": {"type": "m.id.user", "user": username},
-            "password": password,
-            "refresh_token": False,
-        }
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                response = await client.post(
-                    f"{HOMESERVER_URL.rstrip('/')}/_matrix/client/v3/login",
-                    json=payload,
-                )
-                if response.status_code == 200:
-                    result = response.json()
-                    principal = str(result.get("user_id", "")).strip()
-                    access_token = str(result.get("access_token", ""))
-                    # The dashboard needs only proof of the password login. Revoke the
-                    # temporary Matrix access token immediately instead of retaining it.
-                    if principal and access_token:
-                        try:
-                            await client.post(
-                                f"{HOMESERVER_URL.rstrip('/')}/_matrix/client/v3/logout",
-                                headers={"Authorization": f"Bearer {access_token}"},
-                            )
-                        except httpx.HTTPError:
-                            pass
-        except httpx.HTTPError as err:
-            raise HTTPException(503, "Matrix authentication is temporarily unavailable") from err
+        principal = await _matrix_password_principal(username, password)
         auth_kind = "matrix"
 
     if not principal:
@@ -4051,6 +4190,159 @@ h2_runtime = _Hearth2Runtime(
         ('lease_seconds','HEARTH2_LEASE_SECONDS'), ('deadline_seconds','HEARTH2_DEADLINE_SECONDS'))
         if name in os.environ},
 )
+
+# ---------------------------------------------------------------- OAuth connector sign-in
+#
+# Enabled only when HEARTH_MEMORY_PUBLIC_URL is set. The MCP SDK's handlers serve the
+# metadata, registration, authorize, token and revoke endpoints; the consent page below
+# is where a human proves who they are and binds the grant to a scope profile.
+
+def _oauth_approver(principal: str) -> bool:
+    """Only the admin token or a configured human (HEARTH_HUMAN_IDS) may approve a grant."""
+    if principal == "admin":
+        return True
+    localpart = _localpart(principal)
+    return bool(HUMAN_IDS) and principal.startswith("@") and localpart in HUMAN_IDS and localpart not in _roster()
+
+
+def _consent_response(body: str, status: int = 200, redirect_origin: str = ""):
+    from fastapi.responses import HTMLResponse
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>Connect to Hearth Memory</title><link rel="stylesheet" href="/static/app.css">'
+        f'</head><body><main class="oauth-consent">{body}</main></body></html>'
+    )
+    response = HTMLResponse(page, status_code=status)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+        f"form-action 'self' {redirect_origin}".rstrip()
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _consent_form(txn: str, request_info: dict, error: str = "", status: int = 200):
+    import html
+    from urllib.parse import urlsplit
+    client, params = request_info["client"], request_info["params"]
+    target = urlsplit(str(params.redirect_uri))
+    origin = f"{target.scheme}://{target.netloc}"
+    profiles = oauth_provider.profiles
+    default = profiles.default()
+    options = []
+    for name in profiles.names():
+        profile = profiles.get(name)
+        if not profile:
+            continue
+        checked = " checked" if name == default else ""
+        options.append(
+            f'<label><input type="radio" name="profile" value="{html.escape(name)}"{checked}> '
+            f'<strong>{html.escape(profile.label)}</strong></label>'
+            f'<p>Acts as <code>{html.escape(profile.principal)}</code>, labelled '
+            f'<code>{html.escape(profile.surface)}</code>.<br>'
+            f'Can see and add to these wings only: {html.escape(", ".join(sorted(profile.wings)))}.<br>'
+            f'Tools: {html.escape(", ".join(sorted(profile.tools)))}.</p>')
+    if not options:
+        return _consent_response("<h1>Connect to Hearth Memory</h1><p>No usable access profile is configured.</p>", 503)
+    notice = f'<p role="alert"><strong>{html.escape(error)}</strong></p>' if error else ""
+    matrix = (
+        '<label>Matrix username <input name="username" autocomplete="username"></label>'
+        '<label>Password <input name="password" type="password" autocomplete="current-password"></label>'
+        '<p>or</p>' if HOMESERVER_URL else "")
+    body = (
+        "<h1>Connect to Hearth Memory</h1>"
+        f"<p><strong>{html.escape(client.client_name or 'An application')}</strong> is asking for access. "
+        f"After you approve, you will be sent back to <code>{html.escape(origin)}</code>.</p>"
+        "<p>Only approve this if you started the connection yourself just now.</p>"
+        f"{notice}"
+        '<form method="post" action="/oauth/consent">'
+        f'<input type="hidden" name="txn" value="{html.escape(txn)}">'
+        f'<fieldset><legend>Access</legend>{"".join(options)}</fieldset>'
+        f'<fieldset><legend>Confirm it is you</legend>{matrix}'
+        '<label>Admin token <input name="token" type="password" autocomplete="off"></label></fieldset>'
+        '<button type="submit" name="action" value="approve">Approve</button> '
+        '<button type="submit" name="action" value="deny" formnovalidate>Deny</button>'
+        "</form>")
+    return _consent_response(body, status, origin)
+
+
+if oauth_provider is not None:
+    from mcp.server.auth.routes import create_auth_routes as _oauth_auth_routes
+    from mcp.server.auth.routes import create_protected_resource_routes as _oauth_resource_routes
+    from mcp.server.auth.settings import ClientRegistrationOptions as _OAuthRegistration
+    from mcp.server.auth.settings import RevocationOptions as _OAuthRevocation
+    from pydantic import AnyHttpUrl as _AnyHttpUrl
+
+    _oauth_issuer = _AnyHttpUrl(OAUTH_PUBLIC_URL)
+    _oauth_resource = _AnyHttpUrl(oauth_provider.resource_url)
+    app.router.routes.extend(_oauth_auth_routes(
+        oauth_provider, _oauth_issuer,
+        client_registration_options=_OAuthRegistration(enabled=True, default_scopes=[_oauth.SCOPE]),
+        revocation_options=_OAuthRevocation(enabled=True)))
+    for _resource in (_oauth_resource, _oauth_issuer):
+        # Clients look for the metadata both next to the resource path and at the root.
+        app.router.routes.extend(_oauth_resource_routes(
+            _resource, [_oauth_issuer], scopes_supported=[_oauth.SCOPE], resource_name="Hearth Memory"))
+
+    @app.get("/oauth/consent")
+    def oauth_consent_page(txn: str = ""):
+        request_info = oauth_provider.pending(txn)
+        if not request_info:
+            return _consent_response(
+                "<h1>Connect to Hearth Memory</h1><p>This sign-in request has expired. "
+                "Go back to the application and start the connection again.</p>", 400)
+        return _consent_form(txn, request_info)
+
+    @app.post("/oauth/consent")
+    async def oauth_consent_submit(request: Request):
+        from fastapi.responses import RedirectResponse
+        if not _same_origin(request):
+            raise HTTPException(403, "cross-site request rejected")
+        form = await request.form()
+        txn = str(form.get("txn", ""))
+        request_info = oauth_provider.pending(txn)
+        if not request_info:
+            return _consent_response(
+                "<h1>Connect to Hearth Memory</h1><p>This sign-in request has expired or was "
+                "locked after too many attempts. Start the connection again.</p>", 400)
+        if str(form.get("action", "")) != "approve":
+            target = oauth_provider.deny(txn)
+            return RedirectResponse(target, status_code=303) if target else _consent_response("<p>Cancelled.</p>", 400)
+        if oauth_provider.recent_failures() >= 10:
+            return _consent_form(txn, request_info, "Too many failed sign-ins. Wait 15 minutes and try again.", 429)
+        token = str(form.get("token", "")).strip()
+        username = str(form.get("username", "")).strip()
+        password = str(form.get("password", ""))
+        approver = ""
+        if token:
+            approver = token_principal(token)
+        elif username and password and HOMESERVER_URL:
+            approver = await _matrix_password_principal(username, password)
+        if not approver or not _oauth_approver(approver):
+            oauth_provider.failed_attempt(txn)
+            return _consent_form(txn, request_info, "That sign-in was not accepted. Only the hub owner can approve a connection.", 401)
+        profile = oauth_provider.profiles.get(str(form.get("profile", "")))
+        if not profile or profile.principal not in _roster():
+            return _consent_form(txn, request_info, "That access profile is not available.", 400)
+        target = oauth_provider.approve(txn, profile.name, approver)
+        if not target:
+            return _consent_response("<h1>Connect to Hearth Memory</h1><p>This sign-in request has expired. Start again.</p>", 400)
+        return RedirectResponse(target, status_code=303)
+
+    @app.get("/api/oauth/grants")
+    def oauth_grants(request: Request):
+        require_admin(request)
+        return {"grants": oauth_provider.list_grants(),
+                "profiles": {name: profile.describe() for name in oauth_provider.profiles.names()
+                             if (profile := oauth_provider.profiles.get(name))}}
+
+    @app.delete("/api/oauth/grants/{grant_id}")
+    def oauth_grant_revoke(grant_id: str, request: Request):
+        require_admin(request)
+        if not oauth_provider.revoke_grant(grant_id):
+            raise HTTPException(404, "no live grant with that id")
+        return {"revoked": grant_id}
 
 # Register the catch-all MCP mount after all explicit REST routes.
 app.mount("/", mcp_app)
