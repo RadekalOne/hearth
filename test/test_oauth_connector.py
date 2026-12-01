@@ -59,7 +59,7 @@ class _MatrixClient:
     async def post(self, url, json=None, headers=None):
         if url.endswith("/login"):
             user = json["identifier"]["user"]
-            if user in {"rad", "mallory"} and json["password"] == "correct":
+            if user in {"rad", "dana", "sam", "mallory"} and json["password"] == "correct":
                 return _Response(200, {"user_id": f"@{user}:hearth.test", "access_token": "temporary"})
             return _Response(403, {"errcode": "M_FORBIDDEN"})
         return _Response(200, {})
@@ -70,7 +70,10 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
         "HEARTH_MEMORY_ADMIN_TOKEN": "admin-test-token",
         "HEARTH_HOMESERVER_URL": "http://matrix.test",
         "HEARTH_MEMORY_PUBLIC_URL": "http://127.0.0.1",
-        "HEARTH_HUMAN_IDS": "rad",
+        # rad: human with a legacy memory token and the explicit grant (the production
+        # shape). dana: human with no token. sam: listed human with a token but no grant.
+        "HEARTH_HUMAN_IDS": "rad,dana,sam",
+        "HEARTH_HUMAN_TOKEN_IDS": "rad",
     }
 
     @classmethod
@@ -80,7 +83,8 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
         os.environ.update(cls.ENV)
         os.environ["HEARTH_DATA_DIR"] = cls.data_dir.name
         Path(cls.data_dir.name, "memory-tokens.json").write_text(
-            json.dumps({"codex": "codex-test-token", "claude": "claude-test-token"}), encoding="utf-8")
+            json.dumps({"codex": "codex-test-token", "claude": "claude-test-token",
+                        "rad": "rad-human-token", "sam": "sam-token"}), encoding="utf-8")
         app_path = Path(__file__).parents[1] / "mcp" / "memory" / "app.py"
         spec = importlib.util.spec_from_file_location("hearth_oauth_connector_test_app", app_path)
         cls.memory = importlib.util.module_from_spec(spec)
@@ -135,6 +139,13 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
                 time.sleep(0.1)
 
     async def asyncSetUp(self):
+        # The page pauses approvals after ten failed sign-ins in fifteen minutes. Tests
+        # fail on purpose, so clear that counter between them.
+        store = Path(self.data_dir.name, "oauth.sqlite3")
+        if store.exists():
+            import sqlite3
+            with sqlite3.connect(store) as db:
+                db.execute("DELETE FROM audit WHERE event='consent_failed'")
         self.http = httpx.AsyncClient(base_url=self.base, timeout=10)
 
     async def asyncTearDown(self):
@@ -253,6 +264,28 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("code=", approved.headers["location"])
         grants = (await self.http.get("/api/oauth/grants", headers={"Authorization": "Bearer admin-test-token"})).json()
         self.assertEqual(grants["grants"][0]["approved_by"], "@rad:hearth.test")
+
+    async def test_owner_with_a_memory_token_can_still_approve(self):
+        # Production has `rad` in memory-tokens.json, so he is on the roster. The first
+        # deployed approver check refused him for that reason (2026-12-01).
+        with patch.object(self.memory.httpx, "AsyncClient", _MatrixClient):
+            for fields in (
+                {"username": "rad", "password": "correct"},
+                {"username": "dana", "password": "correct"},
+                {"token": "rad-human-token"},
+                # A password manager filling the token box must not mask a good password.
+                {"username": "rad", "password": "correct", "token": "correct"},
+            ):
+                flow = await self._start()
+                self.assertEqual((await self._approve(flow["txn"], **fields)).status_code, 303, fields)
+            for fields in (
+                {"username": "sam", "password": "correct"},
+                {"token": "sam-token"},
+                {"username": "mallory", "password": "correct"},
+                {"username": "rad", "password": "wrong", "token": "codex-test-token"},
+            ):
+                flow = await self._start()
+                self.assertEqual((await self._approve(flow["txn"], **fields)).status_code, 401, fields)
 
     async def test_browser_form_post_with_null_origin_is_accepted(self):
         # Chrome sends "Origin: null" for a form post from a no-referrer page. The first
