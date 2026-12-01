@@ -4297,7 +4297,13 @@ if oauth_provider is not None:
     @app.post("/oauth/consent")
     async def oauth_consent_submit(request: Request):
         from fastapi.responses import RedirectResponse
-        if not _same_origin(request):
+        # The consent page is served with Referrer-Policy: no-referrer, so browsers send
+        # "Origin: null" on its own form post. That is not a cross-site signal here: the
+        # form carries no ambient credential (no cookie is read) and is bound to an
+        # unguessable transaction, and approval needs a typed sign-in. Only an explicit
+        # foreign origin is refused.
+        origin = request.headers.get("origin", "").rstrip("/")
+        if origin not in {"", "null", OAUTH_PUBLIC_URL}:
             raise HTTPException(403, "cross-site request rejected")
         form = await request.form()
         txn = str(form.get("txn", ""))
