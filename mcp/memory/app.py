@@ -4202,7 +4202,13 @@ def _oauth_approver(principal: str) -> bool:
     if principal == "admin":
         return True
     localpart = _localpart(principal)
-    return bool(HUMAN_IDS) and principal.startswith("@") and localpart in HUMAN_IDS and localpart not in _roster()
+    if not HUMAN_IDS or localpart not in HUMAN_IDS:
+        return False
+    if localpart in _roster():
+        # A human who also holds a memory token is on the roster. As in _work_human, that
+        # needs the separate explicit grant, so HUMAN_IDS alone never promotes an agent.
+        return localpart in HUMAN_TOKEN_IDS
+    return principal.startswith("@")
 
 
 def _consent_response(body: str, status: int = 200, redirect_origin: str = ""):
@@ -4320,12 +4326,18 @@ if oauth_provider is not None:
         token = str(form.get("token", "")).strip()
         username = str(form.get("username", "")).strip()
         password = str(form.get("password", ""))
+        # Try each credential that was supplied. A password manager may fill the token box
+        # as well as the password box, so one bad field must not mask a good sign-in.
         approver = ""
-        if token:
-            approver = token_principal(token)
-        elif username and password and HOMESERVER_URL:
-            approver = await _matrix_password_principal(username, password)
-        if not approver or not _oauth_approver(approver):
+        if username and password and HOMESERVER_URL:
+            candidate = await _matrix_password_principal(username, password)
+            if candidate and _oauth_approver(candidate):
+                approver = candidate
+        if not approver and token:
+            candidate = token_principal(token)
+            if candidate and _oauth_approver(candidate):
+                approver = candidate
+        if not approver:
             oauth_provider.failed_attempt(txn)
             return _consent_form(txn, request_info, "That sign-in was not accepted. Only the hub owner can approve a connection.", 401)
         profile = oauth_provider.profiles.get(str(form.get("profile", "")))
