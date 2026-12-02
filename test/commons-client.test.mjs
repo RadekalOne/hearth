@@ -30,10 +30,22 @@ test('every configured runtime identity receives a real committed receipt', asyn
   const lines = createInterface({input:child.stdout});
   const firstLine = once(lines,'line');
   let diagnostics=''; child.stderr.on('data',c=>{diagnostics+=c;});
-  const startup = setTimeout(()=>child.kill(),15000);
+  // Cold Python start on hosted Windows runners has taken 6-11s even in passing
+  // runs, so 15s flaked. Match the browser fixtures' generous budget and say
+  // plainly when the budget, not the fixture, is what ended the wait.
+  let startup;
+  const timedOut = new Promise((_,reject)=>{startup=setTimeout(()=>{
+    child.kill();
+    reject(Error('Fixture startup timeout after 60s: '+diagnostics));
+  },60000);});
   child.on('error',()=>{});
   t.after(()=>{clearTimeout(startup);lines.close();child.kill();});
-  const [line] = await Promise.race([firstLine,once(child,'exit').then(()=>{throw Error('Fixture failed: '+diagnostics);})]);
+  const exited = once(child,'exit').then(([code,signal])=>{
+    throw Error(`Fixture exited before listening (code ${code}, signal ${signal}): ${diagnostics}`);
+  });
+  // The losers of the race still settle during teardown; keep them handled.
+  exited.catch(()=>{}); timedOut.catch(()=>{});
+  const [line] = await Promise.race([firstLine,exited,timedOut]);
   clearTimeout(startup);
   const {port} = JSON.parse(line);
   for (const principal of ['codex','kimi3','glm53','hy4','mavis']) {
