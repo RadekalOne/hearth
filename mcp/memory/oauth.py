@@ -37,6 +37,7 @@ REFRESH_TTL = 30 * 86400
 CODE_TTL = 300
 PENDING_TTL = 600
 MAX_CLIENTS = 200
+MAX_REFUSALS = 200
 MAX_CONSENT_ATTEMPTS = 5
 SCOPE = "memory"
 
@@ -227,6 +228,7 @@ class HearthOAuthProvider:
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = [str(u) for u in (client_info.redirect_uris or [])]
         if not uris or any(u not in self.redirect_uris for u in uris):
+            self._note_refused_registration(client_info.client_name, uris)
             raise RegistrationError(
                 "invalid_redirect_uri",
                 "this server only registers clients for its allowlisted redirect URIs")
@@ -242,6 +244,29 @@ class HearthOAuthProvider:
             db.execute("INSERT INTO clients (client_id,info,created) VALUES (?,?,?)",
                        (client_info.client_id, client_info.model_dump_json(), now))
             self.store.audit(db, "client_registered", client_info.client_id)
+
+    def _note_refused_registration(self, name: str | None, uris: list[str]) -> None:
+        """Record who was refused, so an operator can tell a misconfigured client of
+        their own from a stranger. The caller is unauthenticated: the text is cleaned
+        and capped, a repeat within the hour is not recorded again, and only the
+        newest MAX_REFUSALS rows are kept."""
+        def clean(text: str, limit: int) -> str:
+            return "".join(c if c.isascii() and c.isprintable() else "?" for c in text)[:limit]
+        shown = " ".join(clean(u, 120) for u in uris[:3]) or "(none)"
+        if len(uris) > 3:
+            shown += f" (+{len(uris) - 3} more)"
+        detail = f"name={clean(name or '', 60) or '(none)'} redirect_uris={shown}"
+        now = time.time()
+        with closing(self.store.connect()) as db, db:
+            if db.execute(
+                    "SELECT 1 FROM audit WHERE event='registration_refused' AND detail=? AND at>?",
+                    (detail, now - 3600)).fetchone():
+                return
+            self.store.audit(db, "registration_refused", detail)
+            db.execute(
+                "DELETE FROM audit WHERE event='registration_refused' AND id NOT IN "
+                "(SELECT id FROM audit WHERE event='registration_refused' "
+                "ORDER BY id DESC LIMIT ?)", (MAX_REFUSALS,))
 
     # -- authorize -> consent --------------------------------------------------------
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
