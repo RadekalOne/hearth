@@ -24,6 +24,12 @@ Claude's (`https://claude.ai/api/mcp/auth_callback` and the `claude.com` equival
 client asking to register any other callback is refused, so a stranger cannot register an
 application that sends sign-in codes to their own site.
 
+Each refusal is written to the `audit` table in `oauth.sqlite3` as `registration_refused`,
+with the application name and the callbacks it asked for. Use it to tell one of your own
+clients with a wrong or missing token (it falls back to OAuth and asks for a `localhost`
+callback) from a stranger. A repeat within the hour is not recorded again and the newest
+200 are kept.
+
 ## Connecting Claude
 
 1. In Claude, add a custom connector with the URL `https://<your host>/mcp`. On a Team or

@@ -240,6 +240,32 @@ class OAuthConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused.json()["error"], "invalid_redirect_uri")
         self.assertEqual((await self._register()).status_code, 201)
 
+    async def test_refused_registration_is_recorded_for_the_operator(self):
+        import sqlite3
+        store = Path(self.data_dir.name, "oauth.sqlite3")
+
+        def refusals():
+            with sqlite3.connect(store) as db:
+                return [row[0] for row in db.execute(
+                    "SELECT detail FROM audit WHERE event='registration_refused' ORDER BY id")]
+
+        before = len(refusals())
+        odd = "http://localhost:53124/callback\x1b[31m" + "x" * 400
+        self.assertEqual((await self._register(odd)).status_code, 400)
+        rows = refusals()
+        self.assertEqual(len(rows), before + 1)
+        # The redirect the client asked for is kept, cleaned of control characters and capped.
+        self.assertIn("redirect_uris=http://localhost:53124/callback", rows[-1])
+        self.assertTrue(rows[-1].isprintable())
+        self.assertLess(len(rows[-1]), 260)
+        # The same client knocking again within the hour does not add a row.
+        self.assertEqual((await self._register(odd)).status_code, 400)
+        self.assertEqual(len(refusals()), before + 1)
+        # A refused client is not registered.
+        with sqlite3.connect(store) as db:
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM clients WHERE info LIKE '%53124%'").fetchone()[0], 0)
+
     # ------------------------------------------------------------------ consent
     async def test_consent_page_names_the_limits_and_allows_the_callback(self):
         flow = await self._start()
