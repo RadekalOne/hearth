@@ -60,7 +60,10 @@ async function renderDecisions(view) {
     for (const row of rows) {
       heldList.append(h("details", {},
         h("summary", { text: row.sender + " · " + when(row.held_at) + (row.event_id ? " · Sent in digest" : " · Held") }),
-        h("div", { class: "work-prose", text: row.body })));
+        h("div", { class: "work-prose", text: row.body }),
+        row.source_room && row.source_event ? h("a", {
+          href: permalink(row.source_room, row.source_event), text: "Open shared-room message",
+        }) : null));
     }
     if (rows.length === 25) {
       const more = h("button", { class: "secondary", text: "Older notifications", onClick: async () => {

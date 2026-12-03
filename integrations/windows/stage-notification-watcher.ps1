@@ -30,21 +30,23 @@ $before = @'
 '@
 $after = @'
     const delivery=await matrix.post(txn,body,event.event_id,peer);
-    if(delivery?.status==='held'){
+    if(delivery?.status==='held'||delivery?.notification_status==='held'){
       if(typeof delivery.receipt_id!=='string'||!delivery.receipt_id
         || typeof delivery.release_at!=='string'||!Number.isFinite(Date.parse(delivery.release_at))){
         throw Error('invalid held notification receipt');
       }
       receipt.held_notice={id:delivery.receipt_id,release_at:delivery.release_at};
-    }else{
-      if(typeof delivery!=='string'||!delivery.startsWith('$'))throw Error('missing Matrix event ID');
-      const posted=await matrix.event(delivery);
+    }
+    if(delivery?.status!=='held'){
+      const eventId=typeof delivery==='string'?delivery:delivery?.event_id;
+      if(typeof eventId!=='string'||!eventId.startsWith('$'))throw Error('missing Matrix event ID');
+      const posted=await matrix.event(eventId);
       if(posted.sender!==config.userId||posted.content?.body!==body)throw Error('posted event readback mismatch');
-      receipt.posted_event=delivery;
+      receipt.posted_event=eventId;
     }
 '@
 $code = Replace-Once $code $before $after
-$code = Replace-Once $code '});return r.event_id;' "});return r.status==='held'?r:r.event_id;"
+$code = Replace-Once $code '});return r.event_id;' "});return r.status==='held'||r.notification_status==='held'?r:r.event_id;"
 $code = Replace-Once $code 'event_id:config.threadId,is_falling_back:true' 'event_id:config.threadId,is_falling_back:false'
 $code = Replace-Once $code "headers:{...headers,'Content-Type':'application/json'}" "headers:{...headers,'Content-Type':'application/json','X-Hearth-Held-Receipt':'1'}"
 $stream = [System.IO.File]::Open($staged, [System.IO.FileMode]::CreateNew)

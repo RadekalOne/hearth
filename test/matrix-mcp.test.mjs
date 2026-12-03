@@ -72,7 +72,11 @@ function fakeHomeserver() {
           return json(200, { status: "held", receipt_id: "notice-1", release_at: "2026-12-07T13:30:00+00:00" });
         }
         sent.push(content);
-        return json(200, { event_id: addEvent("m.room.message", USER, content).event_id });
+        const event_id = addEvent("m.room.message", USER, content).event_id;
+        if (content.body === "post this with its push held") {
+          return json(200, { event_id, notification_status: "held", receipt_id: "notice-2", release_at: "2026-12-07T13:30:00+00:00" });
+        }
+        return json(200, { event_id });
       }
       if (p.includes("/send/m.reaction/")) {
         return json(200, { event_id: addEvent("m.reaction", USER, JSON.parse(body)).event_id });
@@ -231,13 +235,17 @@ test("matrix MCP: enriched reads, unread from marker, reactions, threads, search
   assert.equal(content.body, "@rad the **plan** is ready", "plain body kept for legacy clients");
 
   const plainReply = await call("post_message", { room_id: ROOM, text: "ok", reply_to: e5.event_id });
+  assert.ok(plainReply.event_id);
+  assert.deepEqual(hs.sent.at(-1)["m.relates_to"], { "m.in_reply_to": { event_id: e5.event_id } });
   const held = await call("post_message", { room_id: ROOM, text: "hold this notice" });
   assert.equal(held.status, "held");
   assert.equal(held.receipt_id, "notice-1");
   assert.equal(held.release_at, "2026-12-07T13:30:00+00:00");
   assert.equal(held.event_id, undefined);
-  assert.ok(plainReply.event_id);
-  assert.deepEqual(hs.sent.at(-1)["m.relates_to"], { "m.in_reply_to": { event_id: e5.event_id } });
+  const shared = await call("post_message", { room_id: ROOM, text: "post this with its push held" });
+  assert.equal(shared.notification_status, "held");
+  assert.equal(shared.receipt_id, "notice-2");
+  assert.match(shared.event_id, /^\$/);
 
   const found = await call("search_messages", { room_id: ROOM, contains: "blocked" });
   assert.equal(found.count, 1);

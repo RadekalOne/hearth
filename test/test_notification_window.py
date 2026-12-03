@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import tempfile
 import unittest
 from datetime import datetime
@@ -68,6 +69,7 @@ class NotificationWindowTest(unittest.TestCase):
     def test_after_hours_matrix_decisions_use_authenticated_sender_and_root(self):
         rad, bot = '@rad:matrix.test', '@codex:matrix.test'
         sent = []
+        content_by_path = {}
 
         def upstream(request):
             path = request.url.path
@@ -86,13 +88,15 @@ class NotificationWindowTest(unittest.TestCase):
                     return httpx.Response(200, json={'events_default': 50})
                 return httpx.Response(404, json={'errcode': 'M_NOT_FOUND'})
             sent.append(path)
+            content_by_path[path.rsplit('/', 1)[-1]] = json.loads(request.content)
             if path.endswith('/lost-ack') and sum(value.endswith('/lost-ack') for value in sent) == 1:
                 raise httpx.ReadError('Response lost')
             return httpx.Response(200, json={'event_id': '$' + path.rsplit('/', 1)[1]})
 
         async def exercise(store):
             async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
-                matrix = notifications.MatrixNotifications(store, 'https://matrix.test', rad, {bot})
+                matrix = notifications.MatrixNotifications(store, 'https://matrix.test', rad, {bot},
+                                                           {'!group:matrix.test'})
 
                 async def post(txn, body, stamp='2026-12-04T03:00:00+00:00', room='!room:matrix.test'):
                     return (await matrix.post(http, 'agent-token', 'v3', room,
@@ -116,10 +120,22 @@ class NotificationWindowTest(unittest.TestCase):
                 self.assertEqual((await post('day', {'body': 'status'}, '2026-12-04T22:59:00+00:00'))['event_id'], '$day')
                 self.assertEqual((await post('day', {'body': 'status'}, '2026-12-04T23:01:00+00:00'))['event_id'], '$day')
                 self.assertEqual(sum(path.endswith('/day') for path in sent), 1)
-                self.assertEqual((await post('group-ordinary', {'body': 'Notes for the team'},
-                                             room='!group:matrix.test'))['event_id'], '$group-ordinary')
-                self.assertEqual((await post('task-alert', {'body': '[BLOCKED-NEEDS-RAD] approval needed'},
-                                             room='!group:matrix.test'))['status'], 'held')
+                shared = {'body': 'Notes for the team', 'm.mentions': {'user_ids': ['@third:matrix.test']}}
+                receipt = await post('group-ordinary', shared, room='!group:matrix.test')
+                self.assertEqual(receipt['event_id'], '$group-ordinary')
+                self.assertEqual(receipt['notification_status'], 'held')
+                self.assertEqual(await post('group-ordinary', shared, room='!group:matrix.test'), receipt)
+                self.assertEqual(sum(path.endswith('/group-ordinary') for path in sent), 1)
+                self.assertEqual(content_by_path['group-ordinary'], {**shared, notifications.DEFERRED_PUSH: True})
+                task = await post('task-alert', {'body': '[BLOCKED-NEEDS-RAD] approval needed'},
+                                  room='!group:matrix.test')
+                self.assertEqual((task['event_id'], task['notification_status']), ('$task-alert', 'held'))
+                await post('routine-notice', {'body': 'No push', 'msgtype': 'm.notice'},
+                           room='!group:matrix.test')
+                self.assertNotIn(notifications.DEFERRED_PUSH, content_by_path['routine-notice'])
+                await post('daytime-group', {**shared, notifications.DEFERRED_PUSH: True},
+                           '2026-12-04T22:59:00+00:00', '!group:matrix.test')
+                self.assertEqual(content_by_path['daytime-group'], shared)
                 self.assertEqual((await post('muted', {'body': 'can I post?'},
                                              room='!muted:matrix.test'))['errcode'], 'M_FORBIDDEN')
                 with self.assertRaises(httpx.ReadError):
@@ -135,6 +151,15 @@ class NotificationWindowTest(unittest.TestCase):
             store = NotificationStore(Path(tmp) / 'window.sqlite3')
             store.initialize({'drawer_id': notifications.SOURCE_DRAWER})
             asyncio.run(exercise(store))
+
+    def test_recipient_rule_matches_only_gateway_marked_events(self):
+        spec_path = Path(__file__).resolve().parents[1] / 'config/matrix-quiet-push.json'
+        rule = json.loads(spec_path.read_text())
+        self.assertEqual(rule, {
+            'conditions': [{'kind': 'event_property_is',
+                            'key': 'content.' + notifications.DEFERRED_PUSH.replace('.', r'\.'), 'value': True}],
+            'actions': [],
+        })
 
     def test_digest_reaches_only_the_verified_private_room(self):
         rad, bot = '@rad:matrix.test', '@digest:matrix.test'

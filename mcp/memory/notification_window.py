@@ -14,6 +14,7 @@ import httpx
 
 SOURCE_DRAWER = 'drawer_e05569965a6ecd2e7f8fcaf92cff201a'
 CRITERIA = "active security incident or compromise; outage or data loss that can't wait until 8:30."
+DEFERRED_PUSH = 'org.hearth.deferred_push'
 
 
 class Window:
@@ -85,7 +86,7 @@ class NotificationStore:
                 CREATE TABLE IF NOT EXISTS held_notifications (
                     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL,
                     body TEXT NOT NULL, held_at TEXT NOT NULL, release_at TEXT NOT NULL,
-                    digest TEXT REFERENCES notification_digests(id)
+                    source_room TEXT NOT NULL, digest TEXT REFERENCES notification_digests(id)
                 );
                 CREATE TABLE IF NOT EXISTS after_hours_sends (
                     id TEXT PRIMARY KEY, sender TEXT NOT NULL, reason TEXT NOT NULL,
@@ -145,17 +146,19 @@ class NotificationStore:
             row = db.execute('SELECT * FROM notification_admissions WHERE id=?', (key,)).fetchone()
         return dict(row) if row else None
 
-    def admit(self, key, disposition, fingerprint, sender, now, *, reason='', body='', release_at=None):
+    def admit(self, key, disposition, fingerprint, sender, now, *, reason='', body='', release_at=None,
+              source_room=''):
         with self.transaction() as db:
             existing = db.execute('SELECT * FROM notification_admissions WHERE id=?', (key,)).fetchone()
             if existing:
                 return dict(existing)
             db.execute('INSERT INTO notification_admissions VALUES (?, ?, ?, NULL)',
                        (key, disposition, fingerprint))
-            if disposition == 'held':
+            if disposition in {'held', 'push'}:
                 db.execute("""
-                    INSERT INTO held_notifications (id, sender, body, held_at, release_at) VALUES (?, ?, ?, ?, ?)
-                """, (key, sender, body, now.isoformat(), release_at.isoformat()))
+                    INSERT INTO held_notifications
+                    (id, sender, body, held_at, release_at, source_room) VALUES (?, ?, ?, ?, ?, ?)
+                """, (key, sender, body, now.isoformat(), release_at.isoformat(), source_room))
             elif disposition == 'urgent':
                 db.execute('INSERT INTO after_hours_sends VALUES (?, ?, ?, ?)',
                            (key, sender, reason, now.isoformat()))
@@ -177,8 +180,10 @@ class NotificationStore:
     def held_page(self, before):
         with self.transaction() as db:
             return [dict(row) for row in db.execute("""
-                SELECT h.seq, h.sender, h.body, h.held_at, d.event_id
-                FROM held_notifications AS h LEFT JOIN notification_digests AS d ON h.digest = d.id
+                SELECT h.seq, h.sender, h.body, h.held_at, d.event_id,
+                       h.source_room, n.event_id AS source_event
+                FROM held_notifications AS h JOIN notification_admissions AS n ON h.id = n.id
+                LEFT JOIN notification_digests AS d ON h.digest = d.id
                 WHERE h.seq < ? ORDER BY h.seq DESC LIMIT 25
             """, (before,))]
 
@@ -187,7 +192,12 @@ class NotificationStore:
             existing = db.execute('SELECT id, body FROM notification_digests WHERE event_id IS NULL').fetchone()
             if existing:
                 return existing['id'], existing['body']
-            notices = db.execute('SELECT * FROM held_notifications WHERE digest IS NULL ORDER BY seq').fetchall()
+            notices = db.execute("""
+                SELECT h.*, n.event_id AS source_event
+                FROM held_notifications AS h JOIN notification_admissions AS n ON n.id = h.id
+                WHERE h.digest IS NULL AND (n.disposition = 'held' OR n.event_id IS NOT NULL)
+                ORDER BY h.seq
+            """).fetchall()
             if not notices:
                 return None
             key = 'hearth-digest-' + hashlib.sha256(notices[0]['id'].encode()).hexdigest()
@@ -197,6 +207,9 @@ class NotificationStore:
             for index, notice in enumerate(notices):
                 excerpt = ' '.join(notice['body'].split())
                 line = f"\n• {notice['sender']}: {excerpt[:1500]}{'…' if len(excerpt) > 1500 else ''}"
+                if notice['source_event']:
+                    room, event = (quote(notice[field], safe='') for field in ('source_room', 'source_event'))
+                    line += f'\n  https://matrix.to/#/{room}/{event}'
                 size += len(json.dumps(line, ensure_ascii=False).encode())
                 if size > 44000:
                     lines.append(f'\n\n{len(notices) - index} more in Decisions → Held notifications.')
@@ -205,7 +218,8 @@ class NotificationStore:
             lines.append('\n\nFull notices are in Hearth → Decisions → Held notifications.')
             body = ''.join(lines)
             db.execute('INSERT INTO notification_digests VALUES (?, ?, NULL)', (key, body))
-            db.execute('UPDATE held_notifications SET digest=? WHERE digest IS NULL', (key,))
+            db.executemany('UPDATE held_notifications SET digest=? WHERE id=?',
+                           ((key, notice['id']) for notice in notices))
             return key, body
 
     async def release(self, now, send):
@@ -285,9 +299,12 @@ class MatrixNotifications:
 
     async def post(self, client, token, version, room, event_type, txn, content, now):
         room_path = f'/{version}/rooms/{quote(room, safe="")}'
+        # Only the gateway may set the field used by the recipient's push rule.
+        content = {name: value for name, value in content.items() if name != DEFERRED_PUSH}
 
-        async def pass_through():
-            return await self._send(client, token, room_path, event_type, txn, content)
+        async def pass_through(deferred=False):
+            wire = {**content, DEFERRED_PUSH: True} if deferred else content
+            return await self._send(client, token, room_path, event_type, txn, wire)
 
         identity = await self._request(client, token, 'GET', f'/{version}/account/whoami')
         if not identity.is_success:
@@ -296,7 +313,7 @@ class MatrixNotifications:
         sender = who.get('user_id')
         if sender not in self.agents:
             return await pass_through()
-        if event_type not in {'m.room.message', 'm.room.encrypted', 'm.reaction'} and room not in self.notification_rooms:
+        if event_type not in {'m.room.message', 'm.room.encrypted'}:
             return await pass_through()
         key = hashlib.sha256(json.dumps([sender, who.get('device_id'), version, room, event_type, txn]).encode()).hexdigest()
         fingerprint = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
@@ -316,12 +333,20 @@ class MatrixNotifications:
                 return matrix_error(409, 'This transaction already has different content.', 'M_INVALID_PARAM')
             if admission['disposition'] == 'held':
                 return httpx.Response(200, json=self.store.held_receipt(key))
-            if admission['event_id']:
-                return httpx.Response(200, json={'event_id': admission['event_id']})
-            result = await pass_through()
-            if result.is_success:
-                self.store.confirm(key, result.json()['event_id'])
-            return result
+            deferred = admission['disposition'] == 'push'
+            event_id = admission['event_id']
+            if not event_id:
+                result = await pass_through(deferred)
+                if not result.is_success:
+                    return result
+                event_id = result.json()['event_id']
+                self.store.confirm(key, event_id)
+            payload = {'event_id': event_id}
+            if deferred:
+                receipt = self.store.held_receipt(key)
+                payload.update(notification_status='held', receipt_id=receipt['receipt_id'],
+                               release_at=receipt['release_at'])
+            return httpx.Response(200, json=payload)
 
         async def immediate(disposition='send'):
             return await deliver(self.store.admit(key, disposition, fingerprint, sender, now,
@@ -349,15 +374,12 @@ class MatrixNotifications:
         body = content.get('body')
         directed, exempt = await self._conversation(client, token, room_path, content)
         relation = content.get('m.relates_to')
-        if event_type == 'm.reaction' and isinstance(relation, dict) and relation.get('rel_type') == 'm.annotation':
-            target_id = relation.get('event_id')
-            if isinstance(target_id, str) and target_id.startswith('$'):
-                target = await self._event(client, token, room_path, target_id)
-                directed = target.get('sender') == self.recipient
-                body = f"Reaction {relation.get('key', '')} to {target_id}"
         user_ids = mentions.get('user_ids', []) if isinstance(mentions, dict) else []
         mentioned = ((isinstance(user_ids, list) and self.recipient in user_ids)
                      or (isinstance(mentions, dict) and mentions.get('room') is True))
+        if content.get('msgtype') == 'm.notice' or (
+                isinstance(relation, dict) and relation.get('rel_type') == 'm.replace' and not mentioned):
+            return await immediate('pass')
         localpart = self.recipient.split(':', 1)[0]
         legacy_ping = isinstance(body, str) and (
             self.recipient in body or re.search(rf'(?<!\w){re.escape(localpart)}(?![\w:])|(?<!\w)@room(?!\w)', body, re.I))
@@ -370,13 +392,17 @@ class MatrixNotifications:
             return await immediate('urgent')
         if exempt:
             return await immediate('pass')
-        if event_type not in {'m.room.message', 'm.room.encrypted'} and not isinstance(body, str):
-            body = f'{event_type}: {json.dumps(content, ensure_ascii=False)}'
+        shared_room = len(joined) > 2 or room in self.notification_rooms
+        if event_type == 'm.room.encrypted' and shared_room:
+            body = 'Encrypted Matrix message in a shared room. Open the event in Matrix to read it.'
         if not isinstance(body, str):
             return matrix_error(400, 'This message must be submitted by a sender that can supply digest text.',
                                 'M_INVALID_PARAM')
         if len(body.encode()) > 60000:
             return matrix_error(413, 'Matrix notification exceeds the message size limit.', 'M_TOO_LARGE')
+        if shared_room:
+            return await deliver(self.store.admit(key, 'push', fingerprint, sender, now,
+                                                  body=body, release_at=release_at, source_room=room))
         levels_response = await self._request(client, token, 'GET', room_path + '/state/m.room.power_levels')
         if levels_response.status_code not in {200, 404}:
             return levels_response

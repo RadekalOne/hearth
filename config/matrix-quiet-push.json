@@ -1,0 +1,10 @@
+{
+  "conditions": [
+    {
+      "kind": "event_property_is",
+      "key": "content.org\\.hearth\\.deferred_push",
+      "value": true
+    }
+  ],
+  "actions": []
+}

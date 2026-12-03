@@ -348,6 +348,10 @@ tool(
     if (res.status === "held") {
       return { status: "held", receipt_id: res.receipt_id, release_at: res.release_at };
     }
+    if (res.notification_status === "held") {
+      return { event_id: res.event_id, room_id, thread_root: thread_root ?? null,
+        notification_status: "held", receipt_id: res.receipt_id, release_at: res.release_at };
+    }
     return { event_id: res.event_id, room_id, thread_root: thread_root ?? null };
   }
 );
