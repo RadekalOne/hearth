@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -97,6 +97,55 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(status.json()["authenticated"])
         self.assertEqual(status.headers["cache-control"], "no-store")
         self.assertIn("frame-ancestors 'none'", status.headers["content-security-policy"])
+
+    async def test_notification_decision_requires_recipient_matrix_session(self):
+        memory = self.memory
+        rad = "@rad:hearth.test"
+        path = "/api/decisions/notification-window"
+        settings = memory._notifications.Window().as_dict()
+        memory.notification_store.initialize({
+            "drawer_id": memory._notifications.SOURCE_DRAWER,
+            "source": "Source fixture",
+        })
+        with patch.object(memory, "RAD_MATRIX_ID", rad):
+            self.assertEqual((await self.client.get(path)).status_code, 401)
+            self.assertEqual((await self.client.get(path, headers={
+                "Authorization": "Bearer admin-test-token",
+            })).status_code, 403)
+            self.client.cookies.set(memory.SESSION_COOKIE, memory.create_session("@claude:hearth.test", "matrix"))
+            self.assertEqual((await self.client.put(path, json=settings)).status_code, 403)
+            self.client.cookies.set(memory.SESSION_COOKIE, memory.create_session(rad, "matrix"))
+            self.assertEqual((await self.client.get(path)).json()["source"]["source"], "Source fixture")
+            settings["start"] = "09:00"
+            self.assertEqual((await self.client.put(path, json=settings, headers={
+                "Origin": "https://other.test",
+            })).status_code, 403)
+            self.assertEqual((await self.client.put(path, json=settings)).status_code, 200)
+            self.assertEqual((await self.client.get(path)).json()["settings"]["start"], "09:00")
+
+    async def test_matrix_notification_gateway_accepts_matrix_bearer_and_returns_held(self):
+        memory = self.memory
+        path = "/_matrix/client/v3/rooms/%21private%3Ahearth.test/send/m.room.message/txn"
+        held = {"status": "held", "receipt_id": "held-fixture", "release_at": "2026-12-07T13:30:00Z"}
+        post = AsyncMock(return_value=httpx.Response(200, json=held))
+        with patch.object(memory, "RAD_MATRIX_ID", "@rad:hearth.test"), \
+                patch.object(memory, "_matrix_notifications") as connector:
+            connector.return_value.post = post
+            self.assertEqual((await self.client.options(path)).status_code, 204)
+            self.assertEqual((await self.client.put(path, json={"body": "notice"})).status_code, 401)
+            post.assert_not_called()
+            response = await self.client.put(path, headers={"Authorization": "Bearer matrix-agent-token",
+                                                            "X-Hearth-Held-Receipt": "1"},
+                                             json={"body": "notice"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), held)
+            self.assertEqual(post.await_args.args[1:-1],
+                             ("matrix-agent-token", "v3", "!private:hearth.test", "m.room.message",
+                              "txn", {"body": "notice"}))
+            legacy = await self.client.put(path, headers={"Authorization": "Bearer matrix-agent-token"},
+                                           json={"body": "notice"})
+            self.assertEqual(legacy.status_code, 409)
+            self.assertEqual(legacy.json()["errcode"], "M_HEARTH_HELD")
 
     async def test_token_login_uses_httponly_session_but_mcp_stays_bearer_only(self):
         response = await self.client.post("/api/auth/login", json={"token": "admin-test-token"})
