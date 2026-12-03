@@ -27,6 +27,8 @@
     "mcp/memory/inbox_ack.py",
     "mcp/memory/reviewers.py",
     "mcp/memory/oauth.py",
+    "mcp/memory/notification_window.py",
+    "integrations/windows/stage-notification-watcher.ps1",
     "mcp/memory/dashboard-watchers.json",
     "mcp/memory/Dockerfile",
     "mcp/memory/requirements.txt",
@@ -39,7 +41,7 @@
   "scripts": {
     "test:glossary": "node --test --test-concurrency=1 test/glossary-browser.test.mjs test/commons-connected.test.mjs",
     "test:journal": "node --test --test-concurrency=1 test/journal-browser.test.mjs test/journal-connected.test.mjs",
-    "check": "node --check cli/hearth.mjs && node --check cli/create-hearth.mjs && node --check mcp/matrix/index.mjs && node --check mcp/memory/static/app.js && node --check mcp/memory/static/work.js && node --check mcp/memory/static/slice.js",
+    "check": "node --check cli/hearth.mjs && node --check cli/create-hearth.mjs && node --check mcp/matrix/index.mjs && node --check mcp/memory/static/app.js && node --check mcp/memory/static/work.js && node --check mcp/memory/static/slice.js && node --check mcp/memory/static/decisions.js",
     "test:dashboard": "node --test test/dashboard-slice.test.mjs",
     "test": "node --test test/cli.test.mjs test/matrix-mcp.test.mjs test/notify.test.mjs test/commons-client.test.mjs test/commons-turn.test.mjs test/journal-turn.test.mjs test/commons-standing.test.mjs test/commons-standing-runtime.test.mjs test/commons-runtime-patches.test.mjs",
     "prepublishOnly": "npm run check && npm test",

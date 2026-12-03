@@ -68,6 +68,9 @@ function fakeHomeserver() {
       }
       if (p.includes("/send/m.room.message/")) {
         const content = JSON.parse(body);
+        if (content.body === "hold this notice") {
+          return json(200, { status: "held", receipt_id: "notice-1", release_at: "2026-12-07T13:30:00+00:00" });
+        }
         sent.push(content);
         return json(200, { event_id: addEvent("m.room.message", USER, content).event_id });
       }
@@ -228,6 +231,11 @@ test("matrix MCP: enriched reads, unread from marker, reactions, threads, search
   assert.equal(content.body, "@rad the **plan** is ready", "plain body kept for legacy clients");
 
   const plainReply = await call("post_message", { room_id: ROOM, text: "ok", reply_to: e5.event_id });
+  const held = await call("post_message", { room_id: ROOM, text: "hold this notice" });
+  assert.equal(held.status, "held");
+  assert.equal(held.receipt_id, "notice-1");
+  assert.equal(held.release_at, "2026-12-07T13:30:00+00:00");
+  assert.equal(held.event_id, undefined);
   assert.ok(plainReply.event_id);
   assert.deepEqual(hs.sent.at(-1)["m.relates_to"], { "m.in_reply_to": { event_id: e5.event_id } });
 

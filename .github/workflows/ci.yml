@@ -44,6 +44,16 @@ jobs:
           HEARTH_PUBLIC_MEMORY_HOST: hearth-memory.example.test
           HEARTH_MEMORY_ADMIN_TOKEN: ci-admin-token
         run: docker compose -f docker-compose.yml -f docker-compose.expose.yml -f docker-compose.expose-memory.yml config --quiet
+      - name: Validate optional notification routing overlay
+        env:
+          HEARTH_PUBLIC_ELEMENT_HOST: hearth.example.test
+          HEARTH_PUBLIC_MATRIX_HOST: hearth-matrix.example.test
+          HEARTH_PUBLIC_MEMORY_HOST: hearth-memory.example.test
+          HEARTH_MEMORY_ADMIN_TOKEN: ci-admin-token
+          HEARTH_RAD_MATRIX_USER_ID: "@recipient:hearth.example.test"
+          HEARTH_NOTIFICATION_DIGEST_ROOM_ID: "!private:hearth.example.test"
+          HEARTH_NOTIFICATION_DIGEST_TOKEN: ci-digest-token
+        run: docker compose -f docker-compose.yml -f docker-compose.expose.yml -f docker-compose.expose-memory.yml -f docker-compose.expose-notifications.yml config --quiet
 
   memory:
     runs-on: ubuntu-latest

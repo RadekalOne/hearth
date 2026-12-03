@@ -1,0 +1,19 @@
+# Opt in on the existing HTTPS Matrix hostname after confirming the senders
+# support held receipts. Keep HEARTH_HOMESERVER_URL on the internal homeserver.
+services:
+  memory:
+    networks: [default, hearth-proxy]
+    environment:
+      HEARTH_RAD_MATRIX_USER_ID: ${HEARTH_RAD_MATRIX_USER_ID:?set the notification recipient Matrix ID}
+      HEARTH_NOTIFICATION_DIGEST_ROOM_ID: ${HEARTH_NOTIFICATION_DIGEST_ROOM_ID:?set the private digest room ID}
+      HEARTH_NOTIFICATION_DIGEST_TOKEN: ${HEARTH_NOTIFICATION_DIGEST_TOKEN:?set the digest sender Matrix token}
+      HEARTH_RAD_NOTIFICATION_ROOMS: ${HEARTH_RAD_NOTIFICATION_ROOMS:-}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${HEARTH_PROXY_NETWORK:-hearth-proxy}
+      traefik.http.routers.hearth-matrix-notifications.entrypoints: websecure
+      traefik.http.routers.hearth-matrix-notifications.rule: 'Host("${HEARTH_PUBLIC_MATRIX_HOST:?set the public Matrix host}") && PathRegexp("^/_matrix/client/(v3|r0)/rooms/[^/]+/send/[^/]+/[^/]+$")'
+      traefik.http.routers.hearth-matrix-notifications.priority: "100"
+      traefik.http.routers.hearth-matrix-notifications.tls.certresolver: ${HEARTH_CERTRESOLVER:-letsencrypt}
+      traefik.http.routers.hearth-matrix-notifications.service: hearth-matrix-notifications-svc
+      traefik.http.services.hearth-matrix-notifications-svc.loadbalancer.server.port: "8010"
