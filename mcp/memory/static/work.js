@@ -183,10 +183,12 @@ function workMessage(parent, err) {
   if (!el) { el = h("p", { class: "work-error error", role: "alert" }); parent.append(el); }
   el.textContent = err.message || String(err);
 }
-function workField(label, input) {
+function workField(label, input, hint) {
   const id = `work-field-${workField.next++}`;
   input.id = id;
-  return h("div", { class: "work-field" }, h("label", { for: id, text: label }), input);
+  if (!hint) return h("div", { class: "work-field" }, h("label", { for: id, text: label }), input);
+  input.setAttribute("aria-describedby", `${id}-hint`);
+  return h("div", { class: "work-field" }, h("label", { for: id, text: label }), h("p", { class: "work-field-hint", id: `${id}-hint`, text: hint }), input);
 }
 workField.next = 1;
 function workForm(parent, title, fields, submit) {
@@ -254,8 +256,9 @@ async function renderProjects(view) {
     const title = h("input", { required: true, maxlength: 200 });
     const goal = h("textarea", { required: true, maxlength: 12000, rows: 3 });
     const brief = h("textarea", { maxlength: 12000, rows: 3 });
-    const wing = h("input", { maxlength: 120, placeholder: "Leave blank to start a new collection" });
-    workForm(view, "Start with an idea", [workField("Project name", title), workField("What should this achieve?", goal), workField("Design brief and constraints", brief), workField("Where to save this project’s notes (optional)", wing)],
+    const wing = h("input", { maxlength: 120, pattern: "[A-Za-z0-9_./-]+", title: "Letters, numbers, dots, slashes, underscores or hyphens only, with no spaces", placeholder: "e.g. climate-central/laptop-setup" });
+    workForm(view, "Start with an idea", [workField("Project name", title), workField("What should this achieve?", goal), workField("Design brief and constraints", brief),
+      workField("Memory collection ID (optional)", wing, "A short ID with no spaces that says where Hearth keeps this project’s memory. Leave it blank to create a new one. Write notes and instructions in the brief above, not here.")],
       async () => { const p = await workPost("/api/work/projects", { title: title.value, goal: goal.value, brief: brief.value, memory_wing: wing.value }); selectedProject = p.id; location.hash = workProjectLink(p.id); });
   } }));
   view.append(toolbar);
