@@ -67,6 +67,7 @@ textarea { background: var(--card); border: 1px solid var(--line); border-radius
 .work-field { margin: .65rem 0; }
 .work-field label { display: block; margin-bottom: .3rem; color: var(--dim); }
 .work-field input, .work-field select { width: 100%; }
+.work-field-hint { margin: 0 0 .35rem; color: var(--dim); font-size: .85rem; }
 .work-form { margin: 1rem 0; }
 .work-note { border-top: 1px solid var(--line); padding: .7rem 0; }
 .detail h3 { margin-top: 1rem; }

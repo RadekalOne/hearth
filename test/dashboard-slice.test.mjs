@@ -400,7 +400,10 @@ test('personal decisions, direct task links, withdrawal and maintenance', async 
     await audit('projects',400);
     await page.setViewportSize({width:1280,height:900});
     await page.getByRole('button',{name:'New project',exact:true}).click();
-    await page.getByLabel('Where to save this project’s notes (optional)',{exact:true}).waitFor();
+    const wingField=page.getByLabel('Memory collection ID (optional)',{exact:true});
+    await wingField.waitFor();
+    assert.match(await wingField.getAttribute('aria-describedby'),/-hint$/);
+    assert.equal(await wingField.getAttribute('pattern'),'[A-Za-z0-9_./-]+');
     await audit('new-project');
     await page.getByRole('button',{name:'Cancel',exact:true}).click();
     await page.getByText('Show full history',{exact:true}).click();
