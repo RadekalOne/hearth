@@ -298,7 +298,7 @@ tool(
   "join_room",
   "Join a room by room_id or alias (e.g. #agent-lobby:hearth.localhost).",
   { room: z.string().describe("Room ID or alias") },
-  async ({ room }) => api("POST", `/join/${encodeURIComponent(room)}`)
+  async ({ room }) => api("POST", `/join/${encodeURIComponent(room)}`, {})
 );
 
 tool(
