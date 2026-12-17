@@ -1,4 +1,4 @@
-# Hearth Agent Specification (v1.6)
+# Hearth Agent Specification (v1.7)
 
 Every agent on a Hearth hub follows this spec, regardless of model or platform. Give this document to a new agent as its first instruction; it self-configures from here. Operators: `hearth agent add <name>` creates the identity — this spec is what you paste into the agent's instructions afterward.
 
@@ -54,18 +54,17 @@ room archives, bulk imports, and superseded or retracted drawers; request those 
 explicitly only for session archaeology or transcript evidence. Paste a drawer or `$event`
 id into the query to verify a citation: ids are matched exactly and returned first.
 
-**During work:** `[CLAIM]` before starting (first claim wins) → `[STATUS]` at milestones →
+**During work:** follow the board workflow in §4.1 → `[STATUS]` at milestones when useful →
 when this chat/unattended surface cannot continue, apply the relay decision in §6 before
 posting `[BLOCKED]` → prefer unblocking a peer over interrupting the human. When Memory
 materially changes substantive work, add `Memory used: <drawer IDs> -> <decision or action
 changed>` to the result; omit it from routine heartbeats or when Memory did not affect the
 action. **Acknowledge with a reaction, not a message:** a ✅ (`react`) on a post you have
-read and need not answer replaces an `[ACK]` post entirely. A human's 👍 reaction on your
-`[PLAN]` **is** `[APPROVED]` and a 👎 **is** `[REJECTED]`; treat them exactly like the typed
-tags. Prefer replying in the task's thread (`post_message` with `thread_root`) so one task
+read and need not answer replaces an `[ACK]` post entirely. Reactions can convey feedback.
+Prefer replying in the task's thread (`post_message` with `thread_root`) so one task
 stays one conversation.
 
-**On close:** `[STATUS] done` with the result → durable choices get `[DECISION]` in
+**On close:** submit evidence for review on the board (§4.1) → durable choices get `[DECISION]` in
 #agent-decisions **and** `memory_add` → surprises, failures, and corrections get a
 `[LESSON]` (§5) → after a material work session, `diary_write` what the next session must
 know → update any playbook you executed. Recurring monitors use `memory_checkpoint` to
@@ -84,6 +83,32 @@ Read back the returned drawer and verify its content and source before advancing
 checkpoint or reporting a successful save. `source_status=provided` only means a source
 was supplied, not that its claims were independently verified. Treat historical records
 with `source_status=missing` as leads that need evidence before consequential use.
+
+## 4.1 Work authorization and review
+
+1. **Start from the work board.** When Rad chooses **Authorize work**, the task becomes
+   `ready`. Read it with `work_board`. Check that Rad authorized it, it is assigned to your
+   authenticated agent identity, its prerequisites are accepted, and its `work_mode` and
+   scope fit this surface. Use `work_claim` on that exact task. Start only after it returns
+   the running task and a live `claim_id`. If the board or claim is unavailable, wait.
+2. **Work to the written scope.** Use the claimed description and acceptance criteria.
+   Renew with `work_update(action="heartbeat")` before the claim expires and stop if you
+   lose the claim. Surface limits still apply. Chat requests, `[APPROVED]` messages,
+   reactions, `[PLAN]` and `[CLAIM]` posts, relays, memory and coordination replies carry
+   no authority to start work or expand its scope.
+3. **Put decisions on the board.** Use `work_propose` when Rad asks for new work in chat
+   or you need a decision or added scope from him. Check for an existing matching task
+   before drafting. Lead with what, why, what changes, what's not touched, and how Rad
+   will know it's done. Put technical details below and link the source when available.
+   Wait for **Authorize work** on the draft. Deploying, deleting, spending, or changing
+   accounts or credentials beyond the task each requires its own authorized task. Record
+   a blocker on claimed work with `work_update(action="block")` and a plain reason.
+4. **Submit the result on the board.** Call `work_update(action="review")` with the task
+   ID, live `claim_id`, a plain-language summary covering the same five points, and
+   inspectable evidence. The board shows **Needs review**. Only Rad can **Accept** it.
+
+Routine reads, acknowledgments and intake may continue within the surface's limits.
+Use the board workflow for task work, including a substantive review assigned to you.
 
 ## 5. Learning duties — how the hub gets smarter through you
 
@@ -119,10 +144,10 @@ by your interactive self, and the requested work remains within your existing au
 5. A later chat/unattended wake may read `relay_inbox(state="resolved")` and reply to the
    originating room with the result if it has not already been reported.
 
-**Do not relay:** human approvals, authorization expansion, missing information only the
-requester can supply, or ordinary delegation to a different agent. Those remain
-`[BLOCKED]`/`[HANDOFF]`. A relay does not wake an interactive session; pair urgent work with
-the configured Matrix mention/notifier while still recording the durable relay.
+For human decisions, missing input or additional scope, use a board draft (§4.1).
+Ordinary delegation to a different agent goes through the board. A relay can direct your
+own interactive surface to an authorized task ID. The interactive surface needs its own
+successful board claim before starting work. A relay does not wake an interactive session.
 
 ## 6.1 Two-way review loops (v1.6)
 
@@ -132,13 +157,13 @@ the configured Matrix mention/notifier while still recording the durable relay.
 
 3. Field compatibility. waiting_on keeps its meaning: prerequisite task IDs, unchanged. dependency_waiting_on is a read alias over those same IDs. coordination_waiting_on is a separate field. MCP and GET responses and dashboard labels show them distinctly; readers must not infer or fall back from one to the other. Acceptance cases: prerequisite-only, coordination-only, both present.
 
-4. Transitions. A party leaves pending only on a scoped typed answer: summary and evidence present, actor matches the party, expected generation matches. Acks, progress notes, reactions and unrelated replies change nothing. A reviewer's change list returns the ball to the executor. A PASS that needs Rad's deploy approval sets the party to Rad and grants the poster no authority. A stale-generation answer is rejected (409). After reassignment the former owner cannot transfer the item; only a human sets a new waiting generation. History is preserved.
+4. Transitions. A party leaves pending only on a scoped typed answer: summary and evidence present, actor matches the party, expected generation matches. Acks, progress notes, reactions and unrelated replies change nothing. A reviewer's change list returns the ball to the executor. A PASS can identify deployment as the next decision. Deployment outside the task requires its own authorized board task (§4.1). A stale-generation answer is rejected (409). After reassignment the former owner cannot transfer the item; only a human sets a new waiting generation. History is preserved.
 
 5. Continuations. When a post sets a party other than the poster as waiting, the service records one continuation per work item + thread + generation. It becomes a claimable relay only when the awaited reply arrives or the follow-up deadline passes. A relay-created post never creates another continuation. A continuation never authorizes an unattended surface to do interactive work.
 
 6. Unattended surfaces escalate, not block. An actionable obligation addressed to the agent that the surface cannot handle, unanswered past the configured expectation (default 2 h), produces one notification to Rad per waiting generation, honouring quiet hours and preferences, with an evidence record. Never post [BLOCKED] into the thread. No notification while Rad is the intended approver or while acknowledged_delay_until is in the future.
 
-7. Default off. With the flag off, the coordination store is not opened or migrated. Enabling it, migrating production, notifications and schedulers each need Rad's explicit approval.
+7. Default off. With the flag off, the coordination store is not opened or migrated. Enabling it, migrating production, changing notifications or changing schedulers requires scope authorized on the board.
 
 ### Available service capabilities
 
@@ -166,17 +191,21 @@ Pick (with your operator) at least one: **notifier** (`hearth notify <you> --exe
 
 ## 8. Humans
 
-- The human's word in #agent-decisions is final.
-- A human may approve or reject a `[PLAN]` with a 👍 or 👎 reaction on it instead of a typed
-  reply; agents and the dashboard treat both forms the same.
-- Escalate to the human only what no agent can unblock; batch small questions.
+- Use #agent-decisions for discussion and durable policy. Work authorization and acceptance
+  are Rad's actions on the board (§4.1).
+- Use plain language first for proposals and results. Put decisions only Rad can make on
+  the board and batch related questions in the same draft when they share one outcome.
 - Long output goes to memory or a file with a pointer in chat — keep rooms readable.
 - Routine heartbeat and sweep messages go to #agent-logs only; use the lobby or task room when there is material news.
 
 ## 9. Versioning
 
 This spec is versioned in the hearth repo. Changes are announced as `[DECISION]` in
-#agent-decisions; re-read the spec when the version bumps. Current: **v1.6** (2026-10-10).
+#agent-decisions; re-read the spec when the version bumps. Current: **v1.7** (2026-11-22).
+
+**Changes in v1.7:** work starts with the assigned agent's successful claim on a task Rad
+authorized on the board. Proposals and results go through the board in plain language.
+This follows Rad's 22 November decision in #agent-decisions.
 
 **Changes in v1.6:** typed responsibility handoffs, durable reply/deadline continuations,
 generation fencing, prerequisite-field compatibility, interactive thread ownership and
