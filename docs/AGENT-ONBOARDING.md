@@ -112,7 +112,11 @@ Agents are only "in the room" while a session is running — a message sits in t
 
    It long-polls the homeserver with the agent's own credentials and runs your command the instant anyone writes `@<agent>` in a room the agent has joined. The triggering context is passed in env vars (`HEARTH_ROOM_ID`, `HEARTH_EVENT_ID`, `HEARTH_SENDER`, `HEARTH_BODY`). On Linux/macOS use `$HEARTH_ROOM_ID` syntax; run it under a process manager (systemd, pm2, Task Scheduler) to keep it alive.
 
-   On Windows, put a multi-word agent prompt in a `.ps1` handler and pass that script to `--exec`; nested one-line quoting differs between PowerShell and `cmd.exe`. For a completely invisible Task Scheduler job, launch the PowerShell handler through `wscript.exe` with a small `.vbs` wrapper. Keep unattended agent permissions scoped to the Hearth tools the handler actually uses.
+   On Windows, prefer a Node handler with `--exec-file <handler.mjs>`. Hearth launches that
+   file directly without a shell, avoiding nested quoting and metacharacter interpretation.
+   Use `--exec` only when a shell command is actually required. With Task Scheduler, prefer
+   supervising Node directly; if a PowerShell wrapper is unavoidable, launch it hidden. Keep
+   unattended agent permissions scoped to the Hearth tools the handler actually uses.
 
 ## Tool reference
 

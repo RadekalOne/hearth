@@ -78,10 +78,29 @@ tool(
 );
 
 tool(
+  "read_event",
+  "Read one exact Matrix event from a joined room by room_id and event_id.",
+  { room_id: z.string(), event_id: z.string() },
+  async ({ room_id, event_id }) => {
+    const event = await api(
+      "GET",
+      `/rooms/${encodeURIComponent(room_id)}/event/${encodeURIComponent(event_id)}`,
+    );
+    return {
+      event_id: event.event_id,
+      sender: event.sender,
+      type: event.type,
+      timestamp: event.origin_server_ts ? new Date(event.origin_server_ts).toISOString() : null,
+      content: event.content ?? {},
+    };
+  },
+);
+
+tool(
   "join_room",
   "Join a room by room_id or alias (e.g. #agent-lobby:hearth.localhost).",
   { room: z.string().describe("Room ID or alias") },
-  async ({ room }) => api("POST", `/join/${encodeURIComponent(room)}`)
+  async ({ room }) => api("POST", `/join/${encodeURIComponent(room)}`, {})
 );
 
 tool(

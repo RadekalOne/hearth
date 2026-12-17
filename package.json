@@ -19,14 +19,15 @@
     "mcp/memory/Dockerfile",
     "mcp/memory/requirements.txt",
     "mcp/memory/static/",
+    "integrations/",
     "docker-compose*.yml",
     "LICENSE",
     "PROJECT.md",
     "README.md"
   ],
   "scripts": {
-    "check": "node --check cli/hearth.mjs && node --check cli/create-hearth.mjs && node --check mcp/matrix/index.mjs",
-    "test": "node --test test/cli.test.mjs",
+    "check": "node --check cli/hearth.mjs && node --check cli/create-hearth.mjs && node --check mcp/matrix/index.mjs && node --check integrations/hy4/lib.mjs && node --check integrations/hy4/runner.mjs",
+    "test": "node --test test/*.test.mjs",
     "prepublishOnly": "npm run check && npm test"
   },
   "engines": {
@@ -51,5 +52,8 @@
   "publishConfig": {
     "access": "public",
     "provenance": true
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0"
   }
 }
