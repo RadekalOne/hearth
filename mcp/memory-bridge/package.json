@@ -1,0 +1,10 @@
+{
+  "name": "hearth-memory-bridge",
+  "version": "0.2.0",
+  "description": "stdio<->streamable-HTTP bridge for the Hearth memory MCP (Phase 1 ready: transparent passthrough of memory_bootstrap, memory_checkpoint, hearth://bootstrap, and the full 9-tool catalog from upstream)",
+  "type": "module",
+  "bin": { "hearth-memory-bridge": "bridge.mjs" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}
