@@ -115,7 +115,7 @@ function workForm(parent, title, fields, submit) {
   form.querySelector("input,textarea,select")?.focus();
 }
 async function renderProjects(view) {
-  const board = await api("/api/work");
+  const board = await api(categoryPath("/api/work"));
   elementBase = board.element_url || elementBase;
   clear(view);
   const projects = board.projects;
@@ -128,9 +128,10 @@ async function renderProjects(view) {
     const title = h("input", { required: true, maxlength: 200 });
     const goal = h("textarea", { required: true, maxlength: 12000, rows: 3 });
     const brief = h("textarea", { maxlength: 12000, rows: 3 });
+    const category = categorySelect(categoryLabels[state.category] ? state.category : "", "New project category");
     const wing = h("input", { maxlength: 120, placeholder: "Existing HM project, e.g. hearth; blank creates a new project namespace" });
-    workForm(view, "Start with an idea", [workField("Project name", title), workField("What should this achieve?", goal), workField("Design brief and constraints", brief), workField("Shared memory project", wing)],
-      async () => { const p = await workPost("/api/work/projects", { title: title.value, goal: goal.value, brief: brief.value, memory_wing: wing.value }); selectedProject = p.id; });
+    workForm(view, "Start with an idea", [workField("Project name", title), workField("What should this achieve?", goal), workField("Design brief and constraints", brief), workField("Shared memory project", wing), workField("Category", category)],
+      async () => { const p = await workPost("/api/work/projects", { title: title.value, goal: goal.value, brief: brief.value, memory_wing: wing.value, category: category.value }); selectedProject = p.id; });
   } }));
   view.append(toolbar);
   if (!project) {
@@ -138,6 +139,15 @@ async function renderProjects(view) {
     return;
   }
   const tasks = board.tasks.filter(t => t.project_id === project.id);
+  const categoryRow = h("div", {class: "work-toolbar"}, categoryBadge(project.category));
+  if (board.can_manage) {
+    const selectCategory = categorySelect(project.category || "", "Project category");
+    categoryRow.append(selectCategory, h("button", {class: "secondary small", text: "Save project category", onClick: async () => {
+      try { await workPost(`/api/work/projects/${project.id}/category`, {category: selectCategory.value, expected_revision: project.revision}); await render(); }
+      catch (err) { workMessage(view, err); }
+    }}));
+  }
+  view.append(categoryRow);
   view.append(h("div", { class: "card project-brief" }, h("h2", { text: project.title }), h("p", { text: project.goal }),
     project.brief && h("p", { class: "dim work-prose", text: project.brief })));
   const phases = h("div", { class: "work-phases", "aria-label": "Project phase" });
@@ -223,7 +233,8 @@ function workGraph(tasks, board) {
   const levels = new Map();
   const byId = new Map(tasks.map(t => [t.id, t]));
   function level(t) {
-    if (!levels.has(t.id)) levels.set(t.id, t.dependencies.length ? 1 + Math.max(...t.dependencies.map(d => level(byId.get(d)))) : 0);
+    const visible = t.dependencies.filter(d => byId.has(d));
+    if (!levels.has(t.id)) levels.set(t.id, visible.length ? 1 + Math.max(...visible.map(d => level(byId.get(d)))) : 0);
     return levels.get(t.id);
   }
   const counts = new Map(), positions = new Map();
@@ -234,6 +245,7 @@ function workGraph(tasks, board) {
   svg.setAttribute("role", "group"); svg.setAttribute("aria-label", "Task dependencies. Arrows point from prerequisite to dependent task.");
   function shape(tag, attrs, content) { const el = document.createElementNS(ns, tag); Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v)); if (content) el.textContent = content; return el; }
   tasks.forEach(t => t.dependencies.forEach(dep => {
+    if (!positions.has(dep)) return;
     const [x, y] = positions.get(dep), [tx, ty] = positions.get(t.id);
     svg.append(shape("path", { d: `M${x+210} ${y+35} C${x+235} ${y+35},${tx-25} ${ty+35},${tx} ${ty+35}`, class: "work-edge" }),
       shape("path", { d: `M${tx-7} ${ty+30} L${tx} ${ty+35} L${tx-7} ${ty+40}`, class: "work-edge" }));
@@ -249,6 +261,8 @@ function workGraph(tasks, board) {
     svg.append(g);
   });
   holder.append(svg, h("p", { class: "dim", text: "Prerequisite → dependent. Select a task to inspect context and evidence." }));
+  tasks.forEach(t => (t.external_dependencies || []).forEach(dep => holder.append(h("p", {class:"dim"},
+    `${t.title} also depends on ${dep.title} (${workLabels[dep.state]}), outside the selected category: `, categoryBadge(dep.effective_category)))));
   return holder;
 }
 function openWorkTask(task, board) {
@@ -258,10 +272,19 @@ function openWorkTask(task, board) {
     pill(workLabels[task.state], workTone(task.state)), h("p", { class: "dim", text: `Assigned to ${task.assignee || "nobody"}` }),
     h("h3", { text: "Instructions" }), h("p", { class: "work-prose", text: task.description || "No extra instructions." }),
     h("h3", { text: "Acceptance criteria" }), h("p", { class: "work-prose", text: task.acceptance }));
+  detail.append(categoryBadge(task.effective_category));
+  if (board.can_manage) {
+    const selectCategory = categorySelect(task.category || "", "Task category override");
+    detail.append(h("p", {class: "dim", text: "An empty task override inherits its project category."}), selectCategory,
+      h("button", {class: "secondary small", text: "Save task category", onClick: async () => {
+        try { await workPost(`/api/work/tasks/${task.id}/category`, {category: selectCategory.value, expected_revision: task.revision}); await render(); }
+        catch (err) { workMessage(detail, err); }
+      }}));
+  }
   if (task.capability) detail.append(h("p", { class: "dim", text: `${capabilityLabels[task.capability]} · ${modeLabels[task.work_mode || "either"]}` }));
   if (task.dependencies.length) detail.append(h("h3", { text: "Dependencies" }), ...task.dependencies.map(id => {
-    const dep = board.tasks.find(t => t.id === id);
-    return h("button", { class: "link", text: `${dep?.title || id} · ${workLabels[dep?.state] || "unknown"}`, onClick: () => dep && openWorkTask(dep, board) });
+    const dep = board.tasks.find(t => t.id === id) || (task.external_dependencies || []).find(t => t.id === id);
+    return h("button", { class: "link", text: `${dep?.title || id} · ${workLabels[dep?.state] || "unknown"}`, onClick: () => dep && board.tasks.some(t => t.id === dep.id) && openWorkTask(dep, board) });
   }));
   if (task.memory_ids.length) detail.append(h("h3", { text: "Shared memory" }), ...task.memory_ids.map(id => h("button", { class: "link", text: id, onClick: () => openDrawer(id) })));
   const context = h("div");
@@ -332,7 +355,7 @@ function openWorkTask(task, board) {
   detail.append(form);
 }
 async function renderCommunication(view) {
-  const data = await api("/api/work/communication");
+  const data = await api(categoryPath("/api/work/communication"));
   elementBase = data.element_url || elementBase;
   clear(view);
   view.append(h("h1", { text: "Team communication" }), h("p", { class: "dim", text: data.coverage }));
@@ -342,9 +365,20 @@ async function renderCommunication(view) {
   function show() {
     clear(results);
     const events = data.events.filter(e => !selected.value || e.room_id === selected.value).slice().reverse();
-    events.forEach(e => results.append(h("div", { class: "card" }, h("p", { class: "dim", text: `${e.room} · ${e.sender} · ${when(e.ts)}` }),
+    events.forEach(e => {
+      const classification = h("div", {class: "work-toolbar"}, categoryBadge(e.category), h("small", {class: "dim", text:e.category_source}));
+      if (data.can_manage) {
+        const selectCategory = categorySelect(e.category || "", "Message category");
+        classification.append(selectCategory, h("button", {class:"secondary small", text:"Save category", onClick: async () => {
+          try { await workPost("/api/work/communication/category", {room_id:e.room_id, event_id:e.event_id, category:selectCategory.value,
+            source:`Human dashboard review of ${e.room_id}/${e.event_id}`}); await render(); }
+          catch (err) { workMessage(classification, err); }
+        }}));
+      }
+      results.append(h("div", { class: "card" }, classification, h("p", { class: "dim", text: `${e.room} · ${e.sender} · ${when(e.ts)}` }),
       h("p", { class: "work-prose", text: e.body }), h("a", { href: permalink(e.room_id, e.thread_root || e.event_id), target: "_blank", rel: "noopener", text: "Open conversation" }),
-      h("div", { class: "actions" }, actionBar({ ...e, kind: "conversation" })))));
+      h("div", { class: "actions" }, actionBar({ ...e, kind: "conversation" }))));
+    });
     if (!events.length) results.append(h("div", { class: "empty", text: "No messages in this observed window." }));
   }
   selected.addEventListener("change", show);

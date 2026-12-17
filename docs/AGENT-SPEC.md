@@ -149,3 +149,6 @@ superseded or retracted drawers, ids match exactly (§4); `memory_retract` and
 `diary_compact` duties (§4, §5); threads preferred per task (§4). Memory wings follow §1:
 one wing per agent brain (`agent_<name>`); per-machine wings were folded in with their
 original wing kept in metadata, and the Agent Cards of deactivated accounts were retired.
+
+## HM organization categories
+Memory category values: personal (Personal), climate_central (Climate Central). Missing means Needs classification, never Personal by default. Classify by work purpose/owner; if unclear ask Rad exactly "personal or Climate Central". Category labels are organization, not access controls. Optional category arguments retain compatibility with legacy callers. Filters support All (empty), personal, climate_central and unclassified.

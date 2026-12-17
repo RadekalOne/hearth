@@ -66,6 +66,7 @@ const permalink = (roomId, eventId) => elementBase
 // ---------------------------------------------------------------- state
 const state = {
   route: "overview",
+  category: "",
   days: 7,
   surfaceSort: "attention",
   mem: { q: "", wing: "", room: "", classes: { knowledge: true, diary: false, archive: false, import: false },
@@ -77,12 +78,13 @@ const state = {
 };
 try {
   const saved = JSON.parse(localStorage.getItem("hearth.dashboard") || "{}");
+  if (["", "personal", "climate_central", "unclassified"].includes(saved.category)) state.category = saved.category;
   if (saved.days) state.days = saved.days;
   if (["attention", "agent", "recent"].includes(saved.surfaceSort)) state.surfaceSort = saved.surfaceSort;
   if (saved.mem) state.mem = { ...state.mem, ...saved.mem, classes: { ...state.mem.classes, ...(saved.mem.classes || {}) } };
 } catch { /* storage unavailable: defaults are fine */ }
 function persist() {
-  try { localStorage.setItem("hearth.dashboard", JSON.stringify({ days: state.days, surfaceSort: state.surfaceSort, mem: state.mem })); } catch { /* ignore */ }
+  try { localStorage.setItem("hearth.dashboard", JSON.stringify({ category: state.category, days: state.days, surfaceSort: state.surfaceSort, mem: state.mem })); } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------- API
@@ -100,6 +102,12 @@ async function api(path, init) {
     throw err;
   }
   return data;
+}
+const categoryLabels = {personal: "Personal", climate_central: "Climate Central"};
+function categoryPath(path) { return state.category ? `${path}${path.includes("?") ? "&" : "?"}category=${encodeURIComponent(state.category)}` : path; }
+function categoryBadge(value) { return pill(categoryLabels[value] || "Needs classification", value ? "info" : "warn"); }
+function categorySelect(value = "", label = "Category") {
+  return h("select", {"aria-label": label}, ...Object.entries({"": "Needs classification / inherit for tasks", ...categoryLabels}).map(([key, text]) => h("option", {value: key, selected: key === value, text})));
 }
 const settle = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
 
@@ -149,6 +157,8 @@ function currentRoute() {
 async function render() {
   if (!state.authed) return;
   state.route = currentRoute();
+  $("work-category").value = state.category;
+  $("work-category").disabled = !["memory", "projects", "communication"].includes(state.route);
   for (const a of $("tabs").querySelectorAll("a")) a.classList.toggle("active", a.dataset.route === state.route);
   closeDetail();
   const view = clear($("view"));
@@ -338,6 +348,7 @@ function actionBar(i) {
     try {
       await matrixPost("/api/matrix/act", {
         action, room_id: i.room_id, event_id: i.event_id, thread_root: i.thread_root, text,
+        category: categoryLabels[i.category] ? i.category : "",
       }, sess.token);
       setStatus("sent as " + sess.user + " — refreshing");
       setTimeout(render, 700);
@@ -471,7 +482,7 @@ async function openActivity(roomId, eventId) {
 // ---------------------------------------------------------------- Memory
 let taxonomyCache = null;
 async function renderMemory(view) {
-  const tax = taxonomyCache || (taxonomyCache = await api("/api/taxonomy"));
+  const tax = taxonomyCache || (taxonomyCache = await api(categoryPath("/api/taxonomy")));
   clear(view);
   const grid = h("div", { class: "memory" });
   const palace = h("aside", { class: "card palace" });
@@ -537,6 +548,7 @@ async function runSearch(results) {
   const m = state.mem;
   clear(results).append(h("p", { class: "dim", text: "Searching…" }));
   const params = new URLSearchParams();
+  if (state.category) params.set("category", state.category);
   if (m.wing) params.set("wing", m.wing);
   if (m.room) params.set("room", m.room);
   if (m.author) params.set("added_by", m.author);
@@ -581,6 +593,7 @@ function drawerCard(e) {
   const head = h("div", { class: "head" },
     h("b", { text: `${e.wing || "?"} / ${e.room || "?"}` }),
     pill(classLabel[e.record_class] || e.record_class, classTone[e.record_class]),
+    categoryBadge(e.category),
     e.match === "exact" ? pill("exact match", "ok") : null,
     e.is_current === false ? pill("superseded", "warn") : null,
     e.retracted ? pill("retracted", "bad") : null,
@@ -611,7 +624,7 @@ async function openDrawer(id) {
     pill(classLabel[d.record_class] || d.record_class, classTone[d.record_class]),
     d.is_current === false ? pill("superseded", "warn") : pill("current", "ok"),
     d.retracted ? pill("retracted", "bad") : null));
-  panel.append(h("h3", { text: `${d.wing} / ${d.room}` }));
+  panel.append(categoryBadge(d.category), h("h3", { text: `${d.wing} / ${d.room}` }));
   panel.append(h("div", { class: "content", text: d.content }));
   const dl = h("dl", null,
     h("dt", { text: "Drawer" }), h("dd", { class: "mono", text: d.drawer_id }),
@@ -766,6 +779,10 @@ $("logout").addEventListener("click", async () => {
   }
   await fetch("/api/auth/logout", { method: "POST" });
   showLogin();
+});
+$("work-category").addEventListener("change", e => {
+  state.category = e.target.value; state.mem.wing = ""; state.mem.room = "";
+  taxonomyCache = null; persist(); render();
 });
 $("refresh").addEventListener("click", () => { taxonomyCache = null; render(); });
 window.addEventListener("hashchange", render);

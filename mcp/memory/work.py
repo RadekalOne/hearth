@@ -9,9 +9,14 @@ import re
 import sqlite3
 import time
 import uuid
+import importlib.util
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+_category_spec = importlib.util.spec_from_file_location("work_categories", Path(__file__).with_name("categories.py"))
+_categories = importlib.util.module_from_spec(_category_spec)
+_category_spec.loader.exec_module(_categories)
 
 CAPABILITIES = {"coding": "Coding", "design": "Design", "planning": "Planning & coordination",
                 "research": "Research", "review": "Review & testing", "writing": "Writing"}
@@ -74,6 +79,9 @@ class WorkStore:
                     at TEXT NOT NULL, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS agent_profiles (
                     id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS event_categories (
+                    room_id TEXT NOT NULL, event_id TEXT NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY(room_id,event_id));
             """)
             db.execute("BEGIN IMMEDIATE")
             yield db
@@ -118,9 +126,31 @@ class WorkStore:
         if not re.fullmatch(r"[A-Za-z0-9_./-]+", wing):
             raise WorkError("memory wing must contain letters, numbers, dots, slashes, underscores or hyphens")
         item["memory_wing"] = wing
+        item["category"] = _categories.normalize_category(payload.get("category", ""))
         with self.transaction() as db:
             db.execute("INSERT INTO projects VALUES(?,?)", (item["id"], json.dumps(item)))
             self.event(db, item["id"], "", actor, "project_created", {"title": item["title"]})
+        return item
+
+    def set_project_category(self, actor, human, project_id, category, expected_revision):
+        return self._set_category(actor, human, "projects", project_id, category, expected_revision)
+
+    def set_task_category(self, actor, human, task_id, category, expected_revision):
+        return self._set_category(actor, human, "tasks", task_id, category, expected_revision)
+
+    def _set_category(self, actor, human, table, item_id, category, expected_revision):
+        self.human(human)
+        category = _categories.normalize_category(category)
+        with self.transaction() as db:
+            item = self.get(db, table, item_id)
+            if type(expected_revision) is not int or item["revision"] != expected_revision:
+                raise WorkError("category revision conflict; refresh before editing", 409)
+            before = item.get("category", "")
+            item["category"] = category
+            self.save(db, table, item)
+            self.event(db, item["id"] if table == "projects" else item["project_id"],
+                       "" if table == "projects" else item["id"], actor, "category_changed",
+                       {"before": before, "category": category})
         return item
 
     def project_phase(self, actor, human, project_id, phase):
@@ -319,7 +349,8 @@ class WorkStore:
                 self.save(db, "tasks", task)
                 self.event(db, task["project_id"], task_id, actor, "memory_captured", {"drawer_id": drawer_id})
 
-    def snapshot(self, project_id=""):
+    def snapshot(self, project_id="", category=""):
+        category = _categories.normalize_category_filter(category)
         with self.transaction() as db:
             projects = [json.loads(r[0]) for r in db.execute("SELECT data FROM projects")]
             tasks = [json.loads(r[0]) for r in db.execute("SELECT data FROM tasks")]
@@ -327,14 +358,31 @@ class WorkStore:
                 self.get(db, "projects", project_id)
                 projects = [p for p in projects if p["id"] == project_id]
                 tasks = [t for t in tasks if t["project_id"] == project_id]
-            history = db.execute("SELECT * FROM activity WHERE (?='' OR project_id=?) ORDER BY seq DESC LIMIT 200",
+            history = db.execute("SELECT * FROM activity WHERE (?='' OR project_id=?) ORDER BY seq DESC" + ("" if category else " LIMIT 200"),
                                  (project_id, project_id)).fetchall()
         by_id = {t["id"]: t for t in tasks}
+        by_project = {p["id"]: p for p in projects}
+        for task in tasks:
+            task["effective_category"] = task.get("category") or by_project[task["project_id"]].get("category", "")
         for task in tasks:
             task["waiting_on"] = [d for d in task["dependencies"] if by_id[d]["state"] != "done"]
             task["claim_expired"] = task["state"] == "running" and task["claim_until"] <= time.time()
             # Claim tokens go only to the claiming worker, never the shared board.
             task.pop("claim_id", None)
+        if category:
+            tasks = [t for t in tasks if _categories.matches_category({"category": t["effective_category"]}, category)]
+            selected_ids = {t["id"] for t in tasks}
+            project_matches = {p["id"] for p in projects if _categories.matches_category(p, category)}
+            project_ids = project_matches | {t["project_id"] for t in tasks}
+            projects = [p for p in projects if p["id"] in project_ids]
+            history = [r for r in history if r["task_id"] in selected_ids or
+                       (not r["task_id"] and r["project_id"] in project_matches)]
+            history = history[:200]
+            for task in tasks:
+                task["external_dependencies"] = [
+                    {"id": d, "title": by_id[d]["title"], "state": by_id[d]["state"],
+                     "effective_category": by_id[d]["effective_category"]}
+                    for d in task["dependencies"] if d not in selected_ids]
         return {"projects": projects, "tasks": tasks,
                 "activity": [{**dict(r), "data": json.loads(r["data"])} for r in history], "generated_at": now()}
 
@@ -342,3 +390,71 @@ class WorkStore:
         with self.transaction() as db:
             project_id = self.get(db, "tasks", task_id)["project_id"]
         return self.snapshot(project_id)
+
+    def set_event_category(self, actor, human, room_id, event_id, category, source):
+        self.human(human)
+        category = _categories.normalize_category(category)
+        room_id = text(room_id, "room_id", 240, True)
+        event_id = text(event_id, "event_id", 240, True)
+        if not room_id.startswith("!") or not event_id.startswith("$"):
+            raise WorkError("a category annotation requires a Matrix room and event id")
+        item = {"room_id": room_id, "event_id": event_id, "category": category,
+                "source": text(source, "source", 2000, True), "updated_by": actor, "updated_at": now()}
+        with self.transaction() as db:
+            db.execute("INSERT INTO event_categories VALUES(?,?,?) ON CONFLICT(room_id,event_id) DO UPDATE SET data=excluded.data",
+                       (room_id, event_id, json.dumps(item)))
+            self.event(db, "", "", actor, "communication_category_changed", item)
+        return item
+
+    def categorize_events(self, events, category="", limit=150):
+        category = _categories.normalize_category_filter(category)
+        with self.transaction() as db:
+            annotations = {(r[0], r[1]): json.loads(r[2]) for r in db.execute("SELECT room_id,event_id,data FROM event_categories")}
+            projects = {p[0]: json.loads(p[1]) for p in db.execute("SELECT id,data FROM projects")}
+            tasks = [json.loads(r[0]) for r in db.execute("SELECT data FROM tasks")]
+        associations = {}
+        for task in tasks:
+            if task.get("room_id") and task.get("thread_root"):
+                key = (task["room_id"], task["thread_root"])
+                associations.setdefault(key, set()).add(task.get("category") or projects[task["project_id"]].get("category", ""))
+        by_id = {(e["room_id"], e["event_id"]): e for e in events}
+
+        def resolve(event):
+            key = (event["room_id"], event["event_id"])
+            if key in annotations:
+                return annotations[key]["category"], "reviewed event annotation"
+            if isinstance(event.get("declared_category"), str) and event["declared_category"] in _categories.CATEGORIES:
+                return event["declared_category"], "explicit message category"
+            # Matrix threads have a stable root; ordinary replies may need a
+            # bounded walk through the observed history. Never fetch by guessing.
+            root = event.get("thread_root") or event["event_id"]
+            if not event.get("thread_root"):
+                parent = event.get("reply_to")
+                seen = {event["event_id"]}
+                while parent and parent not in seen and len(seen) < 50:
+                    seen.add(parent)
+                    root = parent
+                    previous = by_id.get((event["room_id"], parent))
+                    if not previous:
+                        break
+                    root = previous.get("thread_root") or parent
+                    if previous.get("thread_root"):
+                        break
+                    parent = previous.get("reply_to")
+            root_key = (event["room_id"], root)
+            if root_key in annotations:
+                return annotations[root_key]["category"], "reviewed thread annotation"
+            root_event = by_id.get(root_key, {})
+            if isinstance(root_event.get("declared_category"), str) and root_event["declared_category"] in _categories.CATEGORIES:
+                return root_event["declared_category"], "explicit thread category"
+            choices = associations.get(root_key, set())
+            if len(choices) == 1:
+                return next(iter(choices)), "project thread association"
+            return "", "conflicting project associations" if choices else "needs classification"
+
+        result = []
+        for event in events:
+            value, source = resolve(event)
+            if _categories.matches_category({"category": value}, category):
+                result.append({**event, "category": value, "category_source": source})
+        return result[-max(1, min(limit, 500)):]

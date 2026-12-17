@@ -244,3 +244,6 @@ button.small.primary { background: var(--accent); color: #fff; }
 .profile-skills { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .4rem 1rem; }
 .work-match { display: flex; align-items: flex-start; flex-wrap: wrap; gap: .5rem; margin: .7rem 0; }
 .work-match small { flex-basis: 100%; }
+
+.category-filter { display:flex; align-items:center; gap:.4rem; font-size:.8rem; }
+.category-filter select { max-width:12rem; }

@@ -15,3 +15,4 @@ scripts/.room-id-map.json
 logs/
 *.bak
 *.pre-migration.bak
+/scripts/reviewed-cc-manifest.json

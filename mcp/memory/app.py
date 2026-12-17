@@ -20,6 +20,7 @@ import secrets as pysecrets
 import time
 import threading
 import uuid
+from functools import wraps
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -80,12 +81,27 @@ MATRIX_TOKEN = os.environ.get("HEARTH_MATRIX_TOKEN", "")
 TOKENS_PATH = os.path.join(DATA_DIR, "memory-tokens.json")
 CURRENT_PRINCIPAL: ContextVar[str] = ContextVar("hearth_memory_principal", default="anonymous")
 MEMORY_WRITE_LOCK = threading.RLock()
+
+
+def _memory_locked(function):
+    @wraps(function)
+    def locked(*args, **kwargs):
+        with MEMORY_WRITE_LOCK:
+            return function(*args, **kwargs)
+    return locked
 # Load the sibling independently of the installed `mcp` package; app.py is also
 # imported directly by the test suite and copied into /app by Docker.
 _work_spec = importlib.util.spec_from_file_location(
     "hearth_work", os.path.join(os.path.dirname(__file__), "work.py"))
 _work_module = importlib.util.module_from_spec(_work_spec)
 _work_spec.loader.exec_module(_work_module)
+_category_spec = importlib.util.spec_from_file_location(
+    "hearth_categories", os.path.join(os.path.dirname(__file__), "categories.py"))
+_categories = importlib.util.module_from_spec(_category_spec)
+_category_spec.loader.exec_module(_categories)
+normalize_category = _categories.normalize_category
+normalize_category_filter = _categories.normalize_category_filter
+matches_category = _categories.matches_category
 work_store = _work_module.WorkStore(os.path.join(DATA_DIR, "work.sqlite3"))
 SESSION_COOKIE = "hearth_session"
 SESSION_TTL_SECONDS = max(
@@ -219,8 +235,10 @@ def _now() -> str:
 
 
 def _where(wing: str | None = None, room: str | None = None,
-           excluded_classes: list[str] | None = None) -> dict | None:
+           excluded_classes: list[str] | None = None, category: str = "") -> dict | None:
     clauses = []
+    if category in _categories.CATEGORIES:
+        clauses.append({"category": category})
     if wing:
         clauses.append({"wing": wing})
     if room:
@@ -450,9 +468,11 @@ def _reject_credential_shapes(**fields: str) -> None:
                 )
 
 
+@_memory_locked
 def add_drawer(wing: str, room: str, content: str, added_by: str,
                source: str | None, surface: str = "", supersedes: str = "",
-               drawer_id: str = "", request_fingerprint: str = "") -> dict:
+               drawer_id: str = "", request_fingerprint: str = "", category: str = "") -> dict:
+    category = normalize_category(category)
     wing = (wing or "").strip()
     room = (room or "").strip()
     if not wing or not room:
@@ -472,6 +492,11 @@ def add_drawer(wing: str, room: str, content: str, added_by: str,
                 f"supersedes target {supersedes} already has successor "
                 f"{old_meta['superseded_by']}; supersede the current drawer instead"
             )
+    if old_meta:
+        previous_category = old_meta.get("category", "")
+        if category and previous_category and category != previous_category:
+            raise ValueError("supersession category conflicts with predecessor; review required")
+        category = category or previous_category
     drawer_id = drawer_id or f"drawer_{uuid.uuid4().hex[:16]}"
     meta = {
         "wing": wing,
@@ -482,6 +507,8 @@ def add_drawer(wing: str, room: str, content: str, added_by: str,
         "record_class": _record_class(room),
         "created_at": _now(),
     }
+    if category:
+        meta["category"] = category
     if request_fingerprint:
         meta["request_fingerprint"] = request_fingerprint
     if supersedes:
@@ -492,14 +519,14 @@ def add_drawer(wing: str, room: str, content: str, added_by: str,
         drawers.update(ids=[supersedes],
                        metadatas=[{**old_meta, "superseded_by": drawer_id}])
     _invalidate_metadata_cache()
-    result = {"drawer_id": drawer_id, "wing": wing, "room": room}
+    result = {"drawer_id": drawer_id, "wing": wing, "room": room, "category": category}
     if supersedes:
         result["supersedes"] = supersedes
     return result
 
 
 def find_similar(wing: str, room: str, content: str, limit: int = 3,
-                 max_distance: float | None = None, exclude: str = "") -> list[dict]:
+                 max_distance: float | None = None, exclude: str = "", category: str = "") -> list[dict]:
     """Nearest current knowledge drawers in the same wing/room within max_distance.
 
     Used by memory_add to warn about (or refuse) near-duplicates. Never raises: a
@@ -510,7 +537,7 @@ def find_similar(wing: str, room: str, content: str, limit: int = 3,
         res = drawers.query(
             query_texts=[content],
             n_results=max(1, min(limit * 3, 20)),
-            where=_where(wing, room),
+            where=_where(wing, room, category=category),
         )
     except Exception:
         return []
@@ -534,6 +561,7 @@ def find_similar(wing: str, room: str, content: str, limit: int = 3,
     return similar
 
 
+@_memory_locked
 def retract_drawer(drawer_id: str, reason: str) -> dict:
     """Mark a drawer as retracted: hidden from default search, kept for audit.
 
@@ -778,6 +806,7 @@ def chain_agent_cards(roster: set[str]) -> dict:
     return {"agents": sorted(by_agent), "linked": linked}
 
 
+@_memory_locked
 def run_consolidation(roster: set[str]) -> dict:
     return {
         "ran_at": _now(),
@@ -789,6 +818,7 @@ def run_consolidation(roster: set[str]) -> dict:
 
 # ---------------------------------------------------------------- diary compaction
 
+@_memory_locked
 def compact_diary(agent: str, drawer_ids: list[str], summary: str, period: str = "") -> dict:
     """Roll several of an agent's diary entries into one summary entry.
 
@@ -851,7 +881,7 @@ _EXACT_TOKEN_RE = re.compile(
 
 
 def _exact_matches(query: str, wing: str | None, room: str | None,
-                   limit: int) -> list[dict]:
+                   limit: int, category: str = "") -> list[dict]:
     tokens = []
     for token in _EXACT_TOKEN_RE.findall(query):
         # Pure-digit "hex" runs are usually dates or counts, not identifiers.
@@ -866,15 +896,15 @@ def _exact_matches(query: str, wing: str | None, room: str | None,
                 got = drawers.get(ids=[token], include=["documents", "metadatas"])
             else:
                 got = drawers.get(
-                    where=_where(wing, room),
+                    where=_where(wing, room, category=category),
                     where_document={"$contains": token},
                     include=["documents", "metadatas"],
-                    limit=limit,
+                    limit=drawers.count() if category == "unclassified" else limit,
                 )
         except Exception:
             continue
         for drawer_id, doc, meta in zip(got["ids"], got["documents"], got["metadatas"]):
-            if drawer_id in seen:
+            if drawer_id in seen or not matches_category(meta, category):
                 continue
             if wing and meta.get("wing") != wing:
                 continue
@@ -898,6 +928,7 @@ def _search_row(drawer_id: str, doc: str, meta: dict, distance: float,
         "record_class": meta.get("record_class") or _classify(meta),
         "created_at": meta.get("created_at"),
         "age_hours": _age_hours(meta.get("created_at")),
+        "category": meta.get("category", ""),
         "distance": round(distance, 4),
         "match": match,
         "is_current": not (meta.get("superseded_by") or meta.get("retracted")),
@@ -923,9 +954,10 @@ def search_drawers(query: str, wing: str | None, room: str | None,
                    include_superseded: bool = False,
                    include_retracted: bool = False,
                    since: str | None = None,
-                   until: str | None = None) -> dict:
+                   until: str | None = None, category: str = "") -> dict:
     if not query or not query.strip():
         raise ValueError("search query is required")
+    category = normalize_category_filter(category)
     requested = max(1, min(limit, 50))
     excluded_classes = []
     if not room and not include_diaries:
@@ -936,7 +968,7 @@ def search_drawers(query: str, wing: str | None, room: str | None,
         excluded_classes.append("import")
 
     # Exact lane first: ids and hashes the embedding cannot see.
-    results = _exact_matches(query, wing, room, requested)
+    results = _exact_matches(query, wing, room, requested, category)
     seen = {row["drawer_id"] for row in results}
 
     # Over-fetch so post-filters (superseded, retracted, date window) still leave a
@@ -944,8 +976,8 @@ def search_drawers(query: str, wing: str | None, room: str | None,
     try:
         res = drawers.query(
             query_texts=[query],
-            n_results=max(requested, min(requested * 4, 100)),
-            where=_where(wing, room, excluded_classes=excluded_classes),
+            n_results=max(1, drawers.count()) if category == "unclassified" else max(requested, min(requested * 4, 100)),
+            where=_where(wing, room, excluded_classes=excluded_classes, category=category),
         )
     except Exception as exc:
         # An unavailable index is not evidence that a fact is absent. Propagate a
@@ -961,6 +993,8 @@ def search_drawers(query: str, wing: str | None, room: str | None,
         if drawer_id in seen:
             continue
         meta = res["metadatas"][0][i]
+        if not matches_category(meta, category):
+            continue
         record_class = meta.get("record_class") or _classify(meta)
         if not room and record_class == "diary" and not include_diaries:
             continue
@@ -1000,6 +1034,7 @@ def search_drawers(query: str, wing: str | None, room: str | None,
     )
     return {
         "query": query,
+        "category": category,
         "mode": "history" if history_mode else "current",
         "excluded_by_default": excluded_by_default,
         "exact_matches": sum(1 for r in results if r["match"] == "exact"),
@@ -1007,9 +1042,15 @@ def search_drawers(query: str, wing: str | None, room: str | None,
     }
 
 
-def status() -> dict:
-    rows = _all_metadata()
-    total = drawers.count()
+def status(category: str = "") -> dict:
+    category = normalize_category_filter(category)
+    all_rows = _all_metadata()
+    category_counts = {key: 0 for key in (*_categories.CATEGORIES, "unclassified")}
+    for _, metadata in all_rows:
+        key = metadata.get("category", "")
+        category_counts[key if key in _categories.CATEGORIES else "unclassified"] += 1
+    rows = [(i, m) for i, m in all_rows if matches_category(m, category)]
+    total = len(rows) if category else drawers.count()
     wings: dict[str, int] = {}
     rooms: dict[str, int] = {}
     hierarchy: dict[str, dict[str, int]] = {}
@@ -1029,6 +1070,8 @@ def status() -> dict:
             retracted += 1
     return {
         "total_drawers": total,
+        "categories": category_counts,
+        "category": category,
         "wings": wings,
         "rooms": rooms,
         "hierarchy": hierarchy,
@@ -1040,9 +1083,10 @@ def status() -> dict:
     }
 
 
-def taxonomy() -> dict:
+def taxonomy(category: str = "") -> dict:
     """Wing -> room -> per-class counts, for the palace map on the dashboard."""
-    rows = _all_metadata()
+    category = normalize_category_filter(category)
+    rows = [(i, m) for i, m in _all_metadata() if matches_category(m, category)]
     wings: dict[str, dict] = {}
     for _, meta in rows:
         wing, room = meta.get("wing", "?"), meta.get("room", "?")
@@ -1313,7 +1357,7 @@ def bootstrap(agent: str = "", surface: str = "", project: str = "",
         "authenticated_as": _principal(),
         "now": _now(),
         "capabilities": {"memory_add_idempotency_key": True, "work_coordination": True,
-                         "work_claim_ttl_seconds": 900, "work_context": True},
+                         "work_claim_ttl_seconds": 900, "work_context": True, "categories": True},
         "protocol": PROTOCOL,
         "default_search": {
             "mode": "current",
@@ -1361,6 +1405,8 @@ def bootstrap(agent: str = "", surface: str = "", project: str = "",
             "projects": sorted(snapshot["hierarchy"].keys()),
             "counts_truncated": snapshot["counts_truncated"],
         },
+        "categories": {"labels": _categories.CATEGORY_FILTERS, "counts": snapshot["categories"],
+                       "instruction": "Classify by purpose/owner. If unclear ask Rad: personal or Climate Central. Missing categories need review; labels do not grant access."},
         "requested_context": {"agent": agent, "surface": surface, "project": project},
     }
     if compact:
@@ -1462,13 +1508,14 @@ def bootstrap_resource() -> str:
 @mcp.tool(annotations=CREATE_TOOL)
 def memory_add(wing: str, room: str, content: str, added_by: str = "agent",
                source: str = "", supersedes: str = "",
-               on_duplicate: str = "warn", idempotency_key: str = "") -> dict:
+               on_duplicate: str = "warn", idempotency_key: str = "", category: str = "") -> dict:
     """Save an evidenced durable fact, decision, lesson or outcome. Source is required.
     wing = project; room = kind/aspect. Authenticated identity controls added_by;
     a differing reported name is retained as surface metadata. Source may be a URL,
     event/drawer id, citation, or verbatim evidence; placeholders are rejected.
     Search before adding; on_duplicate=reject refuses semantic near-copies. Read back
     the returned drawer_id. Pass supersedes=<current drawer id> for a correction.
+    Optional category is personal or climate_central; unclear purpose: ask Rad exactly "personal or Climate Central".
     Use one stable idempotency_key per logical write (task/event plus outcome index).
     Retrying the identical request with the same key returns the original drawer,
     including after a lost response or restart. A changed payload with that key is
@@ -1476,6 +1523,7 @@ def memory_add(wing: str, room: str, content: str, added_by: str = "agent",
     Never use credentials as keys. Without a key, writes retain append semantics.
     Read responses expose source_status=missing/provided; provided does not mean verified.
     """
+    category = normalize_category(category)
     key = (idempotency_key or "").strip()
     if key and not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", key):
         raise ValueError("idempotency_key must be 1-128 letters, digits or _ . : / -")
@@ -1487,7 +1535,7 @@ def memory_add(wing: str, room: str, content: str, added_by: str = "agent",
         # Persist the payload digest on the drawer itself, so a second index cannot
         # get out of sync after a crash. No raw key or authentication token is stored.
         fingerprint = hashlib.sha256(json.dumps(
-            [wing, room, content, author, surface, source, supersedes, on_duplicate],
+            [wing, room, content, author, surface, source, supersedes, on_duplicate] + ([category] if category else []),
             ensure_ascii=False, separators=(",", ":"),
         ).encode()).hexdigest()
         drawer_id = "drawer_" + hashlib.sha256(
@@ -1517,7 +1565,7 @@ def memory_add(wing: str, room: str, content: str, added_by: str = "agent",
                 return {"drawer_id": drawer_id, "wing": meta["wing"], "room": meta["room"],
                         "replayed": True, "is_current": not (meta.get("superseded_by") or meta.get("retracted"))}
         result = _memory_add_impl(wing, room, content, added_by, source, supersedes,
-                                  on_duplicate, drawer_id, fingerprint)
+                                  on_duplicate, drawer_id, fingerprint, category)
         if key:
             result["replayed"] = False
         return result
@@ -1525,7 +1573,7 @@ def memory_add(wing: str, room: str, content: str, added_by: str = "agent",
 
 def _memory_add_impl(wing: str, room: str, content: str, added_by: str = "agent",
                      source: str = "", supersedes: str = "", on_duplicate: str = "warn",
-                     drawer_id: str = "", request_fingerprint: str = "") -> dict:
+                     drawer_id: str = "", request_fingerprint: str = "", category: str = "") -> dict:
     """Store one durable fact, decision, lesson, playbook, preference, or outcome.
     wing = project; room = kind/aspect. Write a concise retrievable statement and put
     verbatim evidence in source or a referenced artifact. Authenticated identity wins over
@@ -1536,6 +1584,7 @@ def _memory_add_impl(wing: str, room: str, content: str, added_by: str = "agent"
     will report the chain. Near-duplicates already in the same wing/room are returned in
     `similar`; on_duplicate="reject" refuses the write instead so you can supersede or
     skip. Prefer superseding an existing drawer over filing a fifth copy of it."""
+    category = normalize_category(category)
     room_norm = (room or "").strip()
     is_knowledge = _record_class(room_norm) == "knowledge"
     if is_knowledge and _is_placeholder_source(source):
@@ -1549,7 +1598,7 @@ def _memory_add_impl(wing: str, room: str, content: str, added_by: str = "agent"
     similar = []
     if is_knowledge and on_duplicate != "ignore":
         similar = find_similar((wing or "").strip(), room_norm, content,
-                               exclude=(supersedes or "").strip())
+                               exclude=(supersedes or "").strip(), category=category)
         if similar and on_duplicate == "reject":
             ids = "; ".join(
                 f"{s['drawer_id']} (d={s['distance']}): {s['content'][:80]!r}" for s in similar
@@ -1562,7 +1611,7 @@ def _memory_add_impl(wing: str, room: str, content: str, added_by: str = "agent"
     author, surface = _author(added_by)
     result = add_drawer(wing, room, content, author, source, surface=surface,
                         supersedes=supersedes, drawer_id=drawer_id,
-                        request_fingerprint=request_fingerprint)
+                        request_fingerprint=request_fingerprint, category=category)
     if similar:
         result["similar"] = similar
         result["hint"] = ("similar drawers already exist; consider superseding one "
@@ -1575,7 +1624,7 @@ def memory_search(query: str, wing: str = "", room: str = "", limit: int = 5,
                   max_distance: float = 1.2, include_diaries: bool = False,
                   include_archives: bool = False, include_imports: bool = False,
                   include_superseded: bool = False, include_retracted: bool = False,
-                  since: str = "", until: str = "") -> dict:
+                  since: str = "", until: str = "", category: str = "") -> dict:
     """Search durable knowledge by default. Diaries, raw archives, bulk imports,
     superseded and retracted drawers are excluded unless explicitly requested. Drawer,
     relay and checkpoint ids, $event ids and hex hashes in the query are looked up
@@ -1587,7 +1636,7 @@ def memory_search(query: str, wing: str = "", room: str = "", limit: int = 5,
         include_diaries=include_diaries, include_archives=include_archives,
         include_imports=include_imports, include_superseded=include_superseded,
         include_retracted=include_retracted,
-        since=since or None, until=until or None,
+        since=since or None, until=until or None, category=category,
     )
 
 
@@ -1637,13 +1686,13 @@ def memory_retract(drawer_id: str, reason: str) -> dict:
 
 
 @mcp.tool(annotations=CREATE_TOOL)
-def diary_write(agent: str, content: str) -> dict:
+def diary_write(agent: str, content: str, category: str = "") -> dict:
     """Write a diary entry for this agent: what happened this session, what you learned,
     and what the next session should know. Use only for material sessions; recurring quiet
     monitors should call memory_checkpoint instead."""
     _require_own_agent(agent)
     author, surface = _author(agent)
-    return add_drawer(f"agent_{agent}", "diary", content, author, "", surface=surface)
+    return add_drawer(f"agent_{agent}", "diary", content, author, "", surface=surface, category=category)
 
 
 @mcp.tool(annotations=READ_ONLY_TOOL)
@@ -1760,6 +1809,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="hearth-memory", lifespan=lifespan)
+
+
+@app.exception_handler(ValueError)
+async def invalid_value(request: Request, error: ValueError):
+    return JSONResponse(status_code=400, content={"detail": str(error)})
 
 
 @app.middleware("http")
@@ -1918,9 +1972,10 @@ async def bulk_import(request: Request):
     ids, docs, metas = [], [], []
     passthrough = (
         "supersedes", "superseded_by", "retracted", "retracted_by", "retracted_at",
-        "retraction_reason", "request_fingerprint",
+        "retraction_reason", "request_fingerprint", "category",
     )
     for it in items:
+        normalize_category(it.get("category", ""))
         content = (it.get("content") or "").strip()
         if not content or not it.get("wing") or not it.get("room"):
             continue
@@ -1942,8 +1997,9 @@ async def bulk_import(request: Request):
         meta["record_class"] = _classify(meta)
         metas.append(meta)
     if ids:
-        drawers.upsert(ids=ids, documents=docs, metadatas=metas)
-        _invalidate_metadata_cache()
+        with MEMORY_WRITE_LOCK:
+            drawers.upsert(ids=ids, documents=docs, metadatas=metas)
+            _invalidate_metadata_cache()
     return {"imported": len(ids), "skipped": len(items) - len(ids)}
 
 
@@ -1983,6 +2039,29 @@ def export_drawers(request: Request, record_class: str = "", wing: str = "",
         media_type="application/x-ndjson",
         headers={"Content-Disposition": f'attachment; filename="hearth-memory-{stamp}.jsonl"'},
     )
+
+
+def _migration_service():
+    spec = importlib.util.spec_from_file_location("hearth_category_migration", os.path.join(os.path.dirname(__file__), "category_migration.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.CategoryMigration(drawers, os.path.join(DATA_DIR, "category-migrations.sqlite3"), MEMORY_WRITE_LOCK, _invalidate_metadata_cache)
+
+
+@app.post("/api/categories/migration/{operation}")
+async def api_category_migration(operation: str, request: Request):
+    require_admin(request)
+    if not _same_origin(request):
+        raise HTTPException(403, "cross-site request rejected")
+    payload = _work_payload(await request.json())
+    service = _migration_service()
+    if operation == "preview":
+        return service.preview(payload.get("rows"))
+    if operation == "apply":
+        return service.apply(payload.get("migration_id"), payload.get("rows"), _principal())
+    if operation == "rollback":
+        return service.rollback(payload.get("migration_id"), _principal())
+    raise HTTPException(404, "unknown migration operation")
 
 
 @app.get("/api/tokens")
@@ -2034,18 +2113,18 @@ async def health():
 
 
 @app.get("/api/status")
-def api_status():
-    return status()
+def api_status(category: str = ""):
+    return status(category)
 
 
 @mcp.tool(annotations=READ_ONLY_TOOL)
-def work_board(project_id: str = "", capability: str = "", work_mode: str = "either") -> dict:
+def work_board(project_id: str = "", capability: str = "", work_mode: str = "either", category: str = "") -> dict:
     """Read durable projects, dependencies, agent ownership and audited work.
     A board assignment does not wake an agent or prove execution started.
     Includes human-maintained capability profiles and global workload. Optionally
     request up to three profile-based matches for a capability and working style.
     """
-    return {**_work_call(work_store.snapshot, project_id),
+    return {**_work_call(work_store.snapshot, project_id, category),
             **_work_call(work_store.agent_directory, _roster(), capability, work_mode)}
 
 
@@ -2108,8 +2187,9 @@ def work_context(task_id: str) -> dict:
     project = next(p for p in board["projects"] if p["id"] == task["project_id"])
     query = task["title"] + " " + task["acceptance"][:1000]
     wing = project["memory_wing"]
-    result = search_drawers(query, wing, None, 5, 0.75)
-    lessons = search_drawers(query, "hearth", "lessons", 3, 0.75)
+    category = task.get("effective_category") or "unclassified"
+    result = search_drawers(query, wing, None, 5, 0.75, category=category)
+    lessons = search_drawers(query, "hearth", "lessons", 3, 0.75, category=category)
     parents = [t for t in board["tasks"] if t["id"] in task["dependencies"]]
     inherited = [ref for parent in parents for ref in parent.get("output_memory_ids", [])]
     pinned = [_drawer_detail(ref) for ref in task["memory_ids"] + task.get("output_memory_ids", []) + inherited]
@@ -2124,6 +2204,9 @@ def work_context(task_id: str) -> dict:
         if key in seen:
             continue
         seen.add(key)
+        if not matches_category(record, category):
+            exclusions.append({"drawer_id": key, "reason": "category mismatch or needs classification"})
+            continue
         if not record.get("is_current") or record.get("record_class") != "knowledge" or record.get("source_status") != "provided":
             exclusions.append({"drawer_id": key, "reason": "not current sourced knowledge",
                                "superseded_by": record.get("superseded_by")})
@@ -2168,7 +2251,7 @@ def work_remember(task_id: str, content: str, kind: str = "outcomes", supersedes
     key = f"work:{task_id}:{kind}:" + hashlib.sha256((content + supersedes).encode()).hexdigest()[:24]
     saved = memory_add(wing=project["memory_wing"], room=kind, content=content,
                        source=source, on_duplicate="reject", supersedes=supersedes,
-                       idempotency_key=key)
+                       idempotency_key=key, category=task.get("effective_category", ""))
     if not _drawer_detail(saved["drawer_id"]):
         raise ValueError("memory write could not be read back; retry the identical capture")
     work_store.link_memory(_principal(), task_id, saved["drawer_id"])
@@ -2180,14 +2263,14 @@ def api_search(q: str, wing: str = "", room: str = "", limit: int = 10,
                include_diaries: bool = False, include_archives: bool = False,
                include_imports: bool = False, include_superseded: bool = False,
                include_retracted: bool = False, since: str = "", until: str = "",
-               added_by: str = ""):
+               added_by: str = "", category: str = ""):
     if not q.strip():
         raise HTTPException(400, "empty query")
     result = search_drawers(
         q, wing or None, room or None, limit, max_distance=1.5,
         include_diaries=include_diaries, include_archives=include_archives,
         include_imports=include_imports, include_superseded=include_superseded,
-        include_retracted=include_retracted, since=since or None, until=until or None,
+        include_retracted=include_retracted, since=since or None, until=until or None, category=category,
     )
     if added_by:
         result["results"] = [r for r in result["results"] if r.get("added_by") == added_by]
@@ -2196,12 +2279,15 @@ def api_search(q: str, wing: str = "", room: str = "", limit: int = 10,
 
 @app.get("/api/recent")
 def api_recent(limit: int = 20, record_class: str = "", wing: str = "", room: str = "",
-               added_by: str = "", include_imports: bool = False):
+               added_by: str = "", include_imports: bool = False, category: str = ""):
     """Newest drawers first. Sorts the cached metadata scan by created_at before
     truncating, so nothing inserted after the collection grew past a page is hidden.
     Bulk imports are excluded unless requested; a class/wing/room/author filter narrows."""
+    category = normalize_category_filter(category)
     rows = []
     for drawer_id, meta in _all_metadata():
+        if not matches_category(meta, category):
+            continue
         cls = meta.get("record_class") or _classify(meta)
         if record_class and cls != record_class:
             continue
@@ -2234,8 +2320,8 @@ def api_recent(limit: int = 20, record_class: str = "", wing: str = "", room: st
 
 
 @app.get("/api/taxonomy")
-def api_taxonomy():
-    return taxonomy()
+def api_taxonomy(category: str = ""):
+    return taxonomy(category)
 
 
 @app.get("/api/drawer/{drawer_id}")
@@ -2325,7 +2411,7 @@ EXTRA_AGENT_IDS = {
 ROOM_FETCH_LIMIT = max(20, min(int(os.environ.get("HEARTH_ROOM_FETCH_LIMIT", "150")), 500))
 SURFACE_CADENCE_MINUTES = int(os.environ.get("HEARTH_SURFACE_CADENCE_MINUTES", "60"))
 # Element Web base used for "open in Element" links (falls back to matrix.to in the UI).
-ELEMENT_WEB_URL = os.environ.get("HEARTH_ELEMENT_URL", "https://hearth.radekal.me").rstrip("/")
+ELEMENT_WEB_URL = os.environ.get("HEARTH_ELEMENT_URL", "https://hearth.example.invalid").rstrip("/")
 UNCLAIMED_TASK_MINUTES = int(os.environ.get("HEARTH_UNCLAIMED_TASK_MINUTES", "120"))
 _ROOM_CACHE: dict = {"at": 0.0, "value": None}
 
@@ -2446,6 +2532,7 @@ async def _fetch_room_events(force: bool = False) -> dict:
                         "room_id": rid, "room": name, "event_id": e.get("event_id", ""),
                         "sender": e.get("sender", ""), "ts": e.get("origin_server_ts", 0),
                         "body": body, "tag": tag, "tag_base": base_tag,
+                        "declared_category": content.get("org.hearth.category", "") if isinstance(content.get("org.hearth.category"), str) and content["org.hearth.category"] in _categories.CATEGORIES else "",
                         "reply_to": (rel.get("m.in_reply_to") or {}).get("event_id"),
                         "thread_root": rel.get("event_id") if rel.get("rel_type") == "m.thread" else None,
                         "mentions": [m for m in (content.get("m.mentions") or {}).get("user_ids", []) or []],
@@ -2828,10 +2915,12 @@ _MATRIX_ACTIONS = {
 }
 
 
-def _thread_reply_content(text: str, target_id: str, thread_root: str | None) -> dict:
+def _thread_reply_content(text: str, target_id: str, thread_root: str | None, category: str = "") -> dict:
     """m.text reply that lives inside the target's thread (root = target when it has none)."""
+    category = normalize_category(category)
     return {
-        "msgtype": "m.text", "body": text,
+        "msgtype": "m.text", "body": f"[{_categories.CATEGORIES[category]}] {text}" if category else text,
+        **({"org.hearth.category": category} if category else {}),
         "m.relates_to": {
             "rel_type": "m.thread", "event_id": thread_root or target_id,
             "is_falling_back": True, "m.in_reply_to": {"event_id": target_id},
@@ -2910,6 +2999,7 @@ async def matrix_act(request: Request):
     event_id = str(body.get("event_id", ""))
     thread_root = str(body.get("thread_root") or "") or None
     text = str(body.get("text", "")).strip()
+    category = normalize_category(body.get("category", ""))
     if action not in _MATRIX_ACTIONS:
         raise HTTPException(400, "unknown action")
     if not (room_id.startswith("!") and event_id.startswith("$")):
@@ -2941,7 +3031,7 @@ async def matrix_act(request: Request):
                 message = f"{prefix} {text}".strip() if prefix else text
                 r = await client.put(
                     f"{base}/rooms/{room_id}/send/m.room.message/{uuid.uuid4().hex}",
-                    headers=headers, json=_thread_reply_content(message, event_id, thread_root))
+                    headers=headers, json=_thread_reply_content(message, event_id, thread_root, category=category))
                 if r.status_code != 200:
                     raise HTTPException(502, f"Matrix rejected the message ({r.status_code})")
                 posted.append(r.json().get("event_id"))
@@ -3022,8 +3112,8 @@ STATIC_FILES = {
 
 
 @app.get("/api/work")
-def api_work(project_id: str = ""):
-    board = _work_call(work_store.snapshot, project_id)
+def api_work(project_id: str = "", category: str = ""):
+    board = _work_call(work_store.snapshot, project_id, category)
     return {**board, **_work_call(work_store.agent_directory, _roster()),
             "can_manage": _work_human(), "agents": sorted(_roster()),
             "element_url": ELEMENT_WEB_URL}
@@ -3057,6 +3147,24 @@ async def api_work_phase(project_id: str, request: Request):
         raise HTTPException(403, "cross-site request rejected")
     payload = _work_payload(await request.json())
     return _work_call(work_store.project_phase, _principal(), _work_human(), project_id, payload.get("phase"))
+
+
+@app.post("/api/work/projects/{project_id}/category")
+async def api_work_project_category(project_id: str, request: Request):
+    if not _same_origin(request):
+        raise HTTPException(403, "cross-site request rejected")
+    payload = _work_payload(await request.json())
+    return _work_call(work_store.set_project_category, _principal(), _work_human(), project_id,
+                      payload.get("category", ""), payload.get("expected_revision"))
+
+
+@app.post("/api/work/tasks/{task_id}/category")
+async def api_work_task_category(task_id: str, request: Request):
+    if not _same_origin(request):
+        raise HTTPException(403, "cross-site request rejected")
+    payload = _work_payload(await request.json())
+    return _work_call(work_store.set_task_category, _principal(), _work_human(), task_id,
+                      payload.get("category", ""), payload.get("expected_revision"))
 
 
 @app.post("/api/work/projects/{project_id}/tasks")
@@ -3104,11 +3212,26 @@ async def api_work_comment(task_id: str, request: Request):
 
 
 @app.get("/api/work/communication")
-async def api_work_communication():
+async def api_work_communication(category: str = ""):
+    normalize_category_filter(category)
     data = await _fetch_room_events()
-    return {"rooms": data["rooms"], "events": data["events"][-150:],
+    return {"rooms": data["rooms"], "events": _work_call(work_store.categorize_events, data["events"], category, 150),
             "generated_at": data["generated_at"], "element_url": ELEMENT_WEB_URL,
+            "can_manage": _work_human(), "category": category,
             "coverage": "bounded cached observer history; open Element for complete conversations"}
+
+
+@app.post("/api/work/communication/category")
+async def api_communication_category(request: Request):
+    if not _same_origin(request):
+        raise HTTPException(403, "cross-site request rejected")
+    _work_call(work_store.human, _work_human())
+    payload = _work_payload(await request.json())
+    data = await _fetch_room_events()
+    if not any(e["room_id"] == payload.get("room_id") and e["event_id"] == payload.get("event_id") for e in data["events"]):
+        raise HTTPException(404, "event is outside the observed window; open its original conversation")
+    return _work_call(work_store.set_event_category, _principal(), True, payload.get("room_id", ""),
+                      payload.get("event_id", ""), payload.get("category", ""), payload.get("source", ""))
 
 
 @app.get("/")
