@@ -299,11 +299,20 @@ test("public deployment config writes proxy hosts and public service URLs", () =
     "https://hearth-matrix.example.test");
 });
 
-test("help includes dashboard observer recovery", () => {
+test("help includes dashboard recovery and shell-free notifier handlers", () => {
   const root = fixture();
   const output = execFileSync(process.execPath,
     [path.join(root, "cli", "hearth.mjs")], { encoding: "utf8", env: fixtureEnv(root) });
   assert.match(output, /hearth dashboard configure/);
+  assert.match(output, /--exec-file <handler\.mjs>/);
+});
+
+test("notify retries its cursor bootstrap instead of failing at startup", () => {
+  const source = fs.readFileSync(path.join(REPO, "cli", "hearth.mjs"), "utf8");
+  assert.match(source, /let since = null;/);
+  assert.match(source, /data = await syncOnce\(since\)/);
+  assert.match(source, /if \(since === null\)/);
+  assert.doesNotMatch(source, /let since = \(await syncOnce\(null\)\)\.next_batch/);
 });
 
 test("create-hearth scaffolds a durable directory and preserves deployment config", () => {

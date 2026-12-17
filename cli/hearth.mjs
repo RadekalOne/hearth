@@ -64,7 +64,7 @@ function readEnvFile(file) {
   const vars = {};
   if (!fs.existsSync(file)) return vars;
   for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
-    const m = line.match(/^([A-Z_]+)=(.*)$/);
+    const m = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
     if (m) vars[m[1]] = m[2];
   }
   return vars;
@@ -591,7 +591,7 @@ function writeAgentWrapper(name) {
 import fs from "node:fs/promises";
 const text = await fs.readFile(new URL("./${name}.env", import.meta.url), "utf8");
 for (const line of text.split(/\\r?\\n/)) {
-  const m = line.match(/^([A-Z_]+)=(.*)$/);
+  const m = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
   if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
 }
 await import(${JSON.stringify(pathToFileURL(matrixServer).href)});
@@ -910,6 +910,28 @@ async function cmdNotify(name, rest) {
   if (!agentEnv.MATRIX_ACCESS_TOKEN) die(`no credentials for '${name}' — run: hearth agent add ${name}`);
   const execIdx = rest.indexOf("--exec");
   const command = execIdx >= 0 ? rest.slice(execIdx + 1).join(" ") : null;
+  const execFileIdx = rest.indexOf("--exec-file");
+  const execFile = execFileIdx >= 0 ? rest[execFileIdx + 1] : null;
+  const runtimeFile = path.join(SECRETS, "agents", `${name}-team.env`);
+  const conversationEnv = readEnvFile(fs.existsSync(runtimeFile) ? runtimeFile : path.join(SECRETS, "agents", `${name}-pilot.env`));
+  const conversationRoom = conversationEnv.HY4_COMMONS_PARTICIPATION === "1" ? conversationEnv.HY4_COMMONS_ROOM_ID : "";
+  const conversationSenders = String(conversationEnv.HY4_COMMONS_SENDERS || conversationEnv.HY4_ALLOWED_SENDERS || "").split(",").map(x=>x.trim());
+  const notifyLogPath = process.env.HEARTH_NOTIFY_LOG;
+  const persistStatus = (message) => {
+    if (!notifyLogPath) return;
+    fs.mkdirSync(path.dirname(notifyLogPath), { recursive: true });
+    fs.appendFileSync(notifyLogPath, `[${new Date().toISOString()}] ${String(message).replace(/[\r\n]+/g, " ")}\n`);
+  };
+  if (command && execFile) die("use only one of --exec or --exec-file");
+  if (execFile && (!fs.existsSync(execFile) || path.extname(execFile).toLowerCase() !== ".mjs")) {
+    die("--exec-file must point to an existing .mjs file");
+  }
+
+  const mathNotifierPath = process.env.HEARTH_MATH_LAB_NOTIFIER;
+  if (mathNotifierPath) {
+    const { startNotifier } = await import(pathToFileURL(mathNotifierPath).href);
+    return startNotifier({ agentEnv, execFile, command, conversationRoom, conversationSenders, log: persistStatus });
+  }
 
   const base = agentEnv.MATRIX_HOMESERVER_URL.replace(/\/$/, "");
   const uid = agentEnv.MATRIX_USER_ID;
@@ -931,15 +953,25 @@ async function cmdNotify(name, rest) {
   }
 
   console.log(`👂 ${uid} listening for mentions ("@${localpart}") — Ctrl+C to stop`);
+  persistStatus(`NOTIFIER_READY agent=${uid} commons_participation=${Boolean(conversationRoom)}`);
   if (command) console.log(`   on mention → ${command}`);
-  let since = (await syncOnce(null)).next_batch;
+  if (execFile) console.log(`   on mention → node ${execFile}`);
+  // The first sync is only a cursor bootstrap, so do not process its historical
+  // timeline. Keep it inside the retry loop: logon tasks commonly start while
+  // Wi-Fi or DNS is still coming up.
+  let since = null;
   for (;;) {
     let data;
     try {
       data = await syncOnce(since);
     } catch (err) {
       console.error(`sync error (${err.message}), retrying in 5s…`);
+      persistStatus(`SYNC_RETRY error=${err.message}`);
       await new Promise((r) => setTimeout(r, 5000));
+      continue;
+    }
+    if (since === null) {
+      since = data.next_batch;
       continue;
     }
     since = data.next_batch;
@@ -949,20 +981,25 @@ async function cmdNotify(name, rest) {
         const body = ev.content?.body ?? "";
         const mentionedUserIds = ev.content?.["m.mentions"]?.user_ids;
         const hasStructuredMention = Array.isArray(mentionedUserIds) && mentionedUserIds.includes(uid);
-        if (!hasStructuredMention && !mentionRe.test(body) && !body.includes(uid)) continue;
+        const ambient = roomId === conversationRoom && conversationSenders.includes(ev.sender) && ["m.text", "m.notice"].includes(ev.content?.msgtype);
+        if (!ambient && !hasStructuredMention && !mentionRe.test(body) && !body.includes(uid)) continue;
         const stamp = new Date().toISOString();
         console.log(`[${stamp}] mention from ${ev.sender} in ${roomId}: ${body.slice(0, 120)}`);
-        if (command) {
-          const res = spawnSync(command, {
-            shell: true, stdio: "inherit",
-            env: {
-              ...process.env,
-              HEARTH_ROOM_ID: roomId,
-              HEARTH_EVENT_ID: ev.event_id,
-              HEARTH_SENDER: ev.sender,
-              HEARTH_BODY: body,
-            },
-          });
+        if (command || execFile) {
+          const childEnv = {
+            ...process.env,
+            HEARTH_ROOM_ID: roomId,
+            HEARTH_EVENT_ID: ev.event_id,
+            HEARTH_SENDER: ev.sender,
+            HEARTH_BODY: body,
+          };
+          const res = execFile
+            ? spawnSync(process.execPath, [path.resolve(execFile)], {
+                shell: false, stdio: "inherit", env: childEnv,
+              })
+            : spawnSync(command, {
+                shell: true, stdio: "inherit", env: childEnv,
+              });
           if (res.status !== 0) console.error(`handler exited with ${res.status}`);
         }
       }
@@ -1071,7 +1108,7 @@ try {
   hearth dashboard configure configure/recover the dashboard Matrix observer
   hearth link [code]          no code: print a hub link code for another machine
                               with code: link this machine to a remote hub
-  hearth notify <agent> [--exec "<command>"]
+  hearth notify <agent> [--exec "<command>" | --exec-file <handler.mjs>]
                               watch for @mentions of an agent; run a command on
                               each (env: HEARTH_ROOM_ID/EVENT_ID/SENDER/BODY)
   hearth status               health-check everything`);

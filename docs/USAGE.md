@@ -332,6 +332,8 @@ node cli/hearth.mjs agent export <name>    # securely transfer an existing ident
 node cli/hearth.mjs agent import <code>    # restore that identity on another machine
 node cli/hearth.mjs link                   # link a remote administration machine
 node cli/hearth.mjs notify <name> --exec "<command>"
+# Or launch a Node handler directly without shell parsing:
+node cli/hearth.mjs notify <name> --exec-file <handler.mjs>
 node cli/hearth.mjs dashboard configure    # repair dashboard Matrix observation
 ```
 
