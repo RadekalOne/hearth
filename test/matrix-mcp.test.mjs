@@ -40,6 +40,10 @@ function fakeHomeserver() {
       };
       if (req.headers.authorization !== "Bearer tok") return json(401, { errcode: "M_UNKNOWN_TOKEN" });
       if (p.endsWith("/account/whoami")) return json(200, { user_id: USER, device_id: "DEV" });
+      if (p.endsWith("/join/" + encodeURIComponent(ROOM))) {
+        if (req.method !== "POST" || body !== "{}") return json(400, { errcode: "M_BAD_JSON" });
+        return json(200, { room_id: ROOM });
+      }
       if (p.endsWith("/joined_rooms")) return json(200, { joined_rooms: [ROOM] });
       if (p.includes("/state/m.room.name")) return json(200, { name: "Agent Tasks" });
       if (p.includes("/state/")) return json(404, { errcode: "M_NOT_FOUND" });
@@ -145,6 +149,17 @@ test("parsers: tag, signature, markdown, reaction key", { skip: !HAS_SDK && "mcp
   assert.match(html, /<a href="https:\/\/x\.y\/z">docs<\/a>/);
   assert.match(html, /<pre><code class="language-sh">echo hi<\/code><\/pre>/);
   assert.match(html, /&lt;script&gt;/, "HTML is escaped, never passed through");
+});
+
+test("join_room posts an empty JSON object", { skip: !HAS_SDK && "mcp/matrix deps not installed" }, async (t) => {
+  const hs = fakeHomeserver();
+  const base = await startServer(hs.server);
+  const { client, call } = await connectClient(base);
+  t.after(async () => {
+    await client.close();
+    hs.server.close();
+  });
+  assert.equal((await call("join_room", { room: ROOM })).room_id, ROOM);
 });
 
 test("matrix MCP: enriched reads, unread from marker, reactions, threads, search", { skip: !HAS_SDK && "mcp/matrix deps not installed" }, async (t) => {
