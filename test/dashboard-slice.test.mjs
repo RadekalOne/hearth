@@ -433,7 +433,12 @@ test('personal decisions, direct task links, withdrawal and maintenance', async 
     await details.getByRole('heading',{name:task.title,exact:true}).waitFor();
     assert.equal(await page.getByLabel('Project',{exact:true}).inputValue(),humanProject.id);
     assert.equal(new URL(page.url()).hash,taskLink);
-    await page.keyboard.press('Escape');
+    // Escape hides the detail before hashchange replaces the board. Wait for
+    // the new work request so the history checks cannot match the old board.
+    await Promise.all([
+      page.waitForRequest(origin+'/api/work'),
+      page.keyboard.press('Escape'),
+    ]);
     await details.waitFor({state:'hidden'});
     await page.getByText('You approved Make a video about Hearth.',{exact:true}).waitFor();
     await page.getByText('codex checked in on Organize the team’s notes (2 times).',{exact:true}).waitFor();
