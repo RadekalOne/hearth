@@ -28,6 +28,50 @@ const health = {knowledge_count:741,total_count:3057,noise_ratio:2316/3057,super
   duplicate_coverage:{complete:false,scanned:250,total:741},source_refs:['drawer_fixture','drawer_other','drawer_unrelated'],
   metric_sources:{knowledge:['drawer_fixture','drawer_other'],noise:['drawer_fixture','drawer_other','drawer_unrelated'],superseded:['drawer_other']},near_duplicate_pairs:[['drawer_fixture','drawer_other']]};
 const drawer={drawer_id:'drawer_fixture',wing:'Hearth',room:'design',record_class:'knowledge',content:'Fixture knowledge',is_current:true};
+
+test('Decisions edits the notification window and shows its source and emergency log', async () => {
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  let browser;
+  try {
+    browser = await chromium.launch({ headless: true });
+    const page = await browser.newPage({ viewport: { width: 400, height: 900 } });
+    let settings = {
+      start: '08:30', end: '18:00', zone: 'America/New_York',
+      weekdays: [0, 1, 2, 3, 4], emergency_criteria: 'Urgent incident',
+    };
+    await page.route('**/api/decisions/notification-window', route => {
+      if (route.request().method() === 'PUT') {
+        settings = route.request().postDataJSON();
+        return route.fulfill({ json: settings });
+      }
+      return route.fulfill({ json: {
+        settings,
+        source: { content: 'Rule fixture', source: 'Source quote fixture', added_by: 'fixture',
+          created_at: '2026-12-03T00:00:00Z', drawer_id: 'drawer_fixture' },
+        after_hours: [{ sender: '@agent:test', reason: 'Incident fixture',
+          sent_at: '2026-12-03T03:00:00Z', event_id: '$override' }],
+        held: [{ seq: 1, sender: '@agent:test', held_at: '2026-12-03T03:00:00Z',
+          body: 'Held fixture', event_id: null }],
+      } });
+    });
+    await page.goto('http://127.0.0.1:' + server.address().port + '/#decisions');
+    await page.getByRole('heading', { name: 'Decisions', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'After-hours sends' }).waitFor();
+    await page.getByText('Incident fixture', { exact: true }).waitFor();
+    await page.getByText('Source decision', { exact: true }).click();
+    await page.getByText('Source quote fixture', { exact: true }).waitFor();
+    await page.getByLabel('Opens at').fill('09:15');
+    await page.getByLabel('Saturday').check();
+    await page.getByRole('button', { name: 'Save notification window' }).click();
+    await page.getByText('Notification window saved.', { exact: true }).waitFor();
+    assert.equal(settings.start, '09:15');
+    assert.deepEqual(settings.weekdays, [0, 1, 2, 3, 4, 5]);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  } finally {
+    if (browser) await browser.close();
+    await new Promise(r => server.close(r));
+  }
+});
 let eventRoom;
 let mode = 'normal';
 let taxonomyWings = [];
