@@ -278,6 +278,21 @@ class MemoryV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(got["retracted"])
         self.assertEqual(got["retracted_by"], "claude")
 
+    def test_retracted_drawer_is_not_current_on_all_read_surfaces(self):
+        d = self.memory.memory_add("hearth", "lessons", "Retired claim with literal ID", source="event evidence")
+        self.memory.memory_retract(d["drawer_id"], "Evidence disproved it")
+        self.assertFalse(self.memory.memory_get(d["drawer_id"])["is_current"])
+        self.assertFalse(self.memory.get_drawers([d["drawer_id"]])["drawers"][0]["is_current"])
+        exact = self.memory.search_drawers(d["drawer_id"], None, None, 5, 1.5)
+        self.assertFalse(exact["results"][0]["is_current"])
+        recent = self.memory.api_recent(wing="hearth", room="lessons")
+        self.assertFalse(recent["entries"][0]["is_current"])
+
+    def test_search_failure_cannot_masquerade_as_empty_results(self):
+        with patch.object(self.memory.drawers, "query", side_effect=RuntimeError("index offline")):
+            with self.assertRaisesRegex(RuntimeError, "no absence conclusion"):
+                self.memory.search_drawers("any new outcomes", None, None, 5, 1.5)
+
     def test_only_author_or_admin_can_retract(self):
         d = self.memory.memory_add("hearth", "lessons", "Claude's lesson", source="s")
         token = self.memory.CURRENT_PRINCIPAL.set("codex")
@@ -475,6 +490,21 @@ class MemoryV2Tests(unittest.IsolatedAsyncioTestCase):
                              {k: v[key] for k, v in second.items()}, key)
         self.assertEqual(second["d-old"]["superseded_by"], "d-know")
 
+    async def test_idempotency_survives_export_restore(self):
+        args = dict(wing="hearth", room="outcomes", content="Restored outcome",
+                    source="event:restore", idempotency_key="restore-task:1")
+        first = self.memory.memory_add(**args)
+        exported = await self.client.get("/api/export")
+        rows = [json.loads(line) for line in exported.text.splitlines() if line.strip()]
+        self.assertIn("request_fingerprint", rows[0])
+        self.memory.drawers.delete(ids=[first["drawer_id"]])
+        restored = await self.client.post("/api/import", json={"drawers": rows})
+        self.assertEqual(restored.status_code, 200)
+        second = self.memory.memory_add(**args)
+        self.assertEqual(second["drawer_id"], first["drawer_id"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(self.memory.drawers.count(), 1)
+
     async def test_export_requires_admin(self):
         response = await self.client.get("/api/export", headers={"Authorization": "Bearer claude-test-token"})
         self.assertEqual(response.status_code, 403)
@@ -514,7 +544,79 @@ class MemoryV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/static/evil.txt")).status_code, 404)
         self.assertNotIn("unsafe-inline", js.headers["content-security-policy"])
 
+    # --- dashboard actions posted as the human ---------------------------------------------------
+
+    def _acting_client(self, sent):
+        class Acting(_MatrixObserver):
+            async def get(self_inner, url, headers=None, params=None):
+                if url.endswith("/account/whoami"):
+                    tok = (headers or {}).get("Authorization", "")
+                    who = {"Bearer rad-token": RAD, "Bearer codex-token": "@codex:hearth.test"}.get(tok)
+                    return _Response(200, {"user_id": who}) if who else _Response(401, {})
+                return await super().get(url, headers=headers, params=params)
+
+            async def put(self_inner, url, headers=None, json=None):
+                sent.append((url, json))
+                return _Response(200, {"event_id": f"$sent{len(sent)}"})
+
+        return Acting
+
+    async def test_dashboard_approve_posts_threaded_reply_and_reaction_as_human(self):
+        sent = []
+        body = {"action": "approve", "room_id": "!tasks", "event_id": "$e4", "thread_root": "$root", "text": "go"}
+        with patch.object(self.memory.httpx, "AsyncClient", self._acting_client(sent)):
+            ok = await self.client.post("/api/matrix/act", json=body, headers={"X-Matrix-Token": "rad-token"})
+            agent = await self.client.post("/api/matrix/act", json=body, headers={"X-Matrix-Token": "codex-token"})
+            expired = await self.client.post("/api/matrix/act", json=body, headers={"X-Matrix-Token": "nope"})
+            other_room = await self.client.post("/api/matrix/act", json={**body, "room_id": "!nowhere"},
+                                                headers={"X-Matrix-Token": "rad-token"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(len(sent), 2)
+        message, reaction = sent
+        self.assertIn("/rooms/!tasks/send/m.room.message/", message[0])
+        self.assertEqual(message[1]["body"], "[APPROVED] go")
+        rel = message[1]["m.relates_to"]
+        self.assertEqual((rel["rel_type"], rel["event_id"], rel["m.in_reply_to"]["event_id"]),
+                         ("m.thread", "$root", "$e4"))
+        self.assertIn("/send/m.reaction/", reaction[0])
+        self.assertEqual(reaction[1]["m.relates_to"], {"rel_type": "m.annotation", "event_id": "$e4", "key": "👍"})
+        self.assertEqual(agent.status_code, 403, "agent accounts cannot approve")
+        self.assertEqual(expired.status_code, 401)
+        self.assertEqual(other_room.status_code, 404)
+        self.assertEqual(len(sent), 2, "rejected calls posted nothing")
+
+    async def test_dashboard_reply_defaults_thread_root_to_target(self):
+        sent = []
+        with patch.object(self.memory.httpx, "AsyncClient", self._acting_client(sent)):
+            r = await self.client.post("/api/matrix/act", headers={"X-Matrix-Token": "rad-token"},
+                                       json={"action": "reply", "room_id": "!tasks", "event_id": "$e4", "text": "hi"})
+            empty = await self.client.post("/api/matrix/act", headers={"X-Matrix-Token": "rad-token"},
+                                           json={"action": "reply", "room_id": "!tasks", "event_id": "$e4"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(sent[0][1]["m.relates_to"]["event_id"], "$e4")
+        self.assertEqual(len(sent), 1, "reply posts no reaction")
+        self.assertEqual(empty.status_code, 400)
+
     # --- dashboard aggregates ------------------------------------------------------------------
+
+    def test_inbox_folds_task_ack_into_parent(self):
+        m = self.memory
+        old = int(m.time.time() * 1000) - 3 * 24 * 3600 * 1000
+
+        def ev(eid, ts, tag, body, sender="@rad:hearth.radekal.me"):
+            return {"room_id": "!r", "event_id": eid, "tag_base": tag.split()[0], "sender": sender,
+                    "body": body, "reply_to": None, "ts": ts, "room": "agent-tasks",
+                    "sig_surface": "", "sig_agent": "", "sig_role": "", "tag": tag, "mentions": []}
+
+        events = [
+            ev("$t", old, "TASK", "[TASK] CODEX-20260909-033109 do the thing", "@claude:hearth.radekal.me"),
+            ev("$ack", old + 1000, "TASK CODEX-20260909-033109",
+               "[TASK CODEX-20260909-033109] queued for the interactive executor", "@codex:hearth.radekal.me"),
+        ]
+        inbox = m._build_inbox({"events": events, "reactions": []}, {"claude", "codex"})
+        self.assertEqual([i["event_id"] for i in inbox["items"]], ["$t"], "ack must not be a second task")
+        self.assertEqual(inbox["element_url"], m.ELEMENT_WEB_URL)
+        self.assertNotIn("_full", inbox["items"][0])
 
     async def test_inbox_surfaces_timeline_agents(self):
         m = self.memory
@@ -546,17 +648,16 @@ class MemoryV2Tests(unittest.IsolatedAsyncioTestCase):
 
         rows = {s["key"]: s for s in surfaces["surfaces"]}
         self.assertIn("mavis@laptop", rows)
-        self.assertEqual(rows["mavis@laptop"]["state"], "ok")
-        self.assertEqual(rows["mavis@laptop"]["expected_every_minutes"], m.SURFACE_CADENCE_MINUTES)
+        self.assertEqual(rows["mavis@laptop"]["state"], "unknown")
+        self.assertEqual(rows["mavis@laptop"]["expected_every_minutes"], 60, "declared schedule without a matching checkpoint remains unknown")
         self.assertEqual(rows["codex@laptop"]["roles"], ["auto", "executor"])
         self.assertEqual(rows["claude@desktop"]["monitors"], ["hearth-room-sweep"])
-        self.assertEqual(rows["claude@desktop"]["state"], "ok", "fresh checkpoint keeps it alive")
+        self.assertEqual(rows["claude@desktop"]["state"], "unknown", "an undeclared historical checkpoint is not an active watcher")
         self.assertIsNotNone(rows["claude@desktop"]["checkpoint_at"])
-        self.assertEqual(rows["claude@unsigned"]["state"], "on-demand")
+        self.assertEqual(rows["claude@unsigned"]["state"], "unknown")
         self.assertEqual(rows["codex@vps"]["roles"], ["executor"])
-        self.assertEqual(rows["codex@vps"]["state"], "on-demand", "an idle executor is not stalled")
-        self.assertIsNone(m._cadence_for("executor"))
-        self.assertEqual(m._cadence_for("auto"), m.SURFACE_CADENCE_MINUTES)
+        self.assertEqual(rows["codex@vps"]["state"], "unknown", "executor role alone does not establish cadence")
+        self.assertIsNone(rows["codex@vps"]["expected_every_minutes"])
         self.assertNotIn("rad@unsigned", rows, "humans are not surfaces")
 
         kinds = [(i["kind"], i.get("event_id") or i.get("drawer_id")) for i in timeline["items"]]
@@ -576,7 +677,9 @@ class MemoryV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cards["mavis"]["last_heartbeat"]["event_id"], "$e7")
         self.assertNotIn("usage", cards["mavis"], "empty usage is omitted, not rendered as noise")
         self.assertFalse(cards["codex"]["awaiting_approval"], "codex's plans were approved/executed")
-        self.assertEqual(sorted(s["surface"] for s in cards["claude"]["surfaces"]), ["desktop", "unsigned"])
+        self.assertEqual(sorted(s["surface"] for s in cards["claude"]["surfaces"]),
+                         ["desktop", "desktop (auto)", "laptop", "laptop (reflection)", "unsigned"],
+                         "declared surfaces remain visible even before their first checkpoint")
 
     async def test_human_ids_override_replaces_token_roster(self):
         m = self.memory

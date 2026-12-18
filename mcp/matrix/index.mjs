@@ -37,6 +37,7 @@ async function api(method, path, body, query, version = "v3") {
   const res = await fetch(url, {
     method,
     headers: {
+      ...(method === "PUT" && path.includes("/send/") ? { "X-Hearth-Held-Receipt": "1" } : {}),
       Authorization: `Bearer ${TOKEN}`,
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
@@ -303,7 +304,7 @@ tool(
 
 tool(
   "post_message",
-  "Post a text message to a room. Optional: reply_to an event, start/continue a thread (thread_root), mention users properly (mentions sets m.mentions and renders pills, so notifiers wake reliably and Commons stays free of plain-text @handles), or render markdown (code fences, `code`, **bold**, links).",
+  "Post a text message and return its event_id, or a held receipt if Hearth queues it for Rad's next notification digest. Use urgent=true with a one-line urgent_reason only for emergencies. Supports replies, threads, mentions and markdown.",
   {
     room_id: z.string(),
     text: z.string(),
@@ -311,9 +312,18 @@ tool(
     thread_root: z.string().optional().describe("Event ID of the thread root; the message is posted into that thread"),
     mentions: z.array(z.string()).optional().describe("Full Matrix user IDs to mention, e.g. @codex:hearth.example"),
     markdown: z.boolean().optional().describe("Render text as markdown-lite into formatted_body"),
+    urgent: z.boolean().optional().describe("Emergency override for Rad's notification window"),
+    urgent_reason: z.string().max(300).optional().describe("One-line reason for the emergency override"),
   },
-  async ({ room_id, text, reply_to, thread_root, mentions, markdown }) => {
+  async ({ room_id, text, reply_to, thread_root, mentions, markdown, urgent, urgent_reason }) => {
+    if ((urgent && (!urgent_reason?.trim() || /[\r\n\u2028\u2029]/u.test(urgent_reason))) || (urgent_reason && !urgent)) {
+      throw new Error("An urgent send requires one line of reason.");
+    }
     const content = { msgtype: "m.text", body: text };
+    if (urgent) {
+      content["org.hearth.urgent"] = true;
+      content["org.hearth.urgent_reason"] = urgent_reason.trim();
+    }
     let html = null;
     if (markdown) html = markdownToHtml(text);
     if (mentions?.length) {
@@ -335,6 +345,13 @@ tool(
       content["m.relates_to"] = { "m.in_reply_to": { event_id: reply_to } };
     }
     const res = await api("PUT", `/rooms/${rid(room_id)}/send/m.room.message/${txnId()}`, content);
+    if (res.status === "held") {
+      return { status: "held", receipt_id: res.receipt_id, release_at: res.release_at };
+    }
+    if (res.notification_status === "held") {
+      return { event_id: res.event_id, room_id, thread_root: thread_root ?? null,
+        notification_status: "held", receipt_id: res.receipt_id, release_at: res.release_at };
+    }
     return { event_id: res.event_id, room_id, thread_root: thread_root ?? null };
   }
 );

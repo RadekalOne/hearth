@@ -1,5 +1,6 @@
 FROM python:3.11-slim
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 # Pre-download the local ONNX embedding model so first run works offline and fast.
@@ -9,7 +10,15 @@ ARG HEARTH_MEMORY_VERSION=0.7.0-phase1
 ARG HEARTH_MEMORY_BUILD_COMMIT=unknown
 LABEL org.opencontainers.image.version=$HEARTH_MEMORY_VERSION \
       org.opencontainers.image.revision=$HEARTH_MEMORY_BUILD_COMMIT
-COPY app.py .
+COPY app.py work.py dashboard.py coordination.py inbox_ack.py .
+COPY app.py work.py dashboard.py coordination.py reviewers.py .
+COPY commons_files.py librarian.py .
+COPY glossary.py .
+COPY journal.py .
+COPY oauth.py .
+COPY notification_window.py .
+COPY dashboard-watchers.json .
+COPY hearth2 ./hearth2
 COPY static ./static
 ENV HEARTH_DATA_DIR=/data
 ENV HEARTH_MEMORY_VERSION=$HEARTH_MEMORY_VERSION

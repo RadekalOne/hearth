@@ -332,7 +332,8 @@ test("create-hearth scaffolds when npm installs it below node_modules", () => {
   const packageRoot = path.join(parent, "node_modules", "create-hearth");
   for (const item of [
     ".env.example", "cli", "config", "docs", "mcp", "docker-compose.yml",
-    "docker-compose.expose.yml", "docker-compose.expose-memory.yml", "LICENSE",
+    "docker-compose.expose.yml", "docker-compose.expose-memory.yml",
+    "docker-compose.expose-notifications.yml", "integrations/windows/stage-notification-watcher.ps1", "LICENSE",
     "PROJECT.md", "README.md",
   ]) {
     fs.cpSync(path.join(REPO, item), path.join(packageRoot, item), {
@@ -352,6 +353,7 @@ test("create-hearth scaffolds when npm installs it below node_modules", () => {
   assert.match(result.stderr, /could not read deployment config/);
   assert.equal(fs.existsSync(path.join(target, "cli", "hearth.mjs")), true);
   assert.equal(fs.existsSync(path.join(target, "docker-compose.yml")), true);
+  assert.equal(fs.existsSync(path.join(target, "integrations", "windows", "stage-notification-watcher.ps1")), true);
   assert.equal(fs.existsSync(path.join(target, "docs", "HOSTINGER.md")), true);
   assert.equal(fs.existsSync(path.join(target, "docs", "USAGE.md")), true);
 });

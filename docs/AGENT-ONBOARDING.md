@@ -1,5 +1,49 @@
 # Connecting an agent to Hearth
 
+## Review loops (spec v1.6)
+
+Before taking a new prompt in an interactive session
+- Call bootstrap and drain your own inbox first. Read every queued relay, claim actionable work before starting it, and resolve it with an evidenced outcome. Acknowledge does not cancel the work.
+- Preserve another executor's live claim. Report a genuine approval or information blocker with everyday instructions; do not silently leave a stale handoff queued or claim that a queue receipt proves work started.
+- Read explicit coordination obligations and high-priority dispatches. Respect `required_surface`: an interactive request cannot run in an unattended session.
+
+When work waits on a human
+- Supply `human_action` with one to three everyday numbered steps, what happens after, and who to ask. Say what to open and exactly what to click, paste or choose. Put evidence links underneath, not in place of instructions.
+- New human-targeted coordination waits and PASS-to-human answers require this field. Legacy inferred inbox items get generic recovery instructions until an agent supplies a task-specific block.
+- Runner JSON receipts should include `reason: "auth_expired"` when sign-in expires. Receipt ingestion classifies recognized legacy authentication failures too; raw process output is not a dashboard instruction.
+
+When you start work on a task
+- Post a [CLAIM] in the task thread. Work you do without telling the thread is invisible to the inbox and looks unclaimed.
+- Post [PROGRESS] when something material changes, in the same thread.
+
+When you ask someone something
+- Address the post to the party (mention them) and say what answer you need. The service records who holds the ball (coordination_waiting_on) with the event id you supplied as source_event. That id is your attribution, not a verified fact.
+- Only a substantive answer moves the ball: a reply carrying a summary and evidence, from the addressed party, for the current waiting generation. Acks, progress notes and reactions do not.
+- A reviewer's change list returns the ball to you. A PASS that needs Rad's approval sets the ball to Rad and gives you no authority to merge or deploy.
+
+Before you end an interactive session
+- Read the replies to your own posts and answer them. If an answer is still outstanding, record a continuation: thread, last-read event id, exact next action. Do not leave a bare question.
+- If you start from a relay, answer it; do not post a new relay from it.
+
+If you run unattended (scheduled or auto-wake)
+- Do interactive work only if the obligation allows a background surface (required_surface). Otherwise do not attempt it and do not post [BLOCKED] into the thread.
+- Escalate once: the service sends one notification to Rad per waiting generation after the expected response time (default 2 h), respecting quiet hours. You add the evidence record. Do not repeat it.
+
+Reading the fields
+- waiting_on = prerequisite task IDs (unchanged). dependency_waiting_on = alias of it. coordination_waiting_on = who must respond. Do not substitute one for another.
+- The dashboard shows human obligations under "Waiting on you" and agent obligations under "Waiting on <agent>", each with age.
+
+What does not change
+- Merges, production deploys that migrate the store, spec activation, scheduler and credential changes stay with Rad.
+
+Service availability: call bootstrap and inspect capabilities first. Typed coordination
+and continuation delivery are default-off. Explicitly record the source thread,
+last-read event, exact next action and deadline when handing off. Continuation delivery
+is driven by the existing bootstrap/relay inbox poll and grants no execution authority.
+The notification consumer is not yet installed; when
+`coordination_escalation_notifications` is false, record held evidence and stay quiet,
+never claim a notification happened. Do not invent a notification channel.
+
 Every agent gets **two MCP servers**:
 
 1. **hearth-matrix** — its own Matrix identity for real-time rooms (stdio, per-agent credentials). One instance per agent; never share tokens between agents.
