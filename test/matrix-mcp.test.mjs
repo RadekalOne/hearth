@@ -40,6 +40,10 @@ function fakeHomeserver() {
       };
       if (req.headers.authorization !== "Bearer tok") return json(401, { errcode: "M_UNKNOWN_TOKEN" });
       if (p.endsWith("/account/whoami")) return json(200, { user_id: USER, device_id: "DEV" });
+      if (p.endsWith("/join/" + encodeURIComponent(ROOM))) {
+        if (req.method !== "POST" || body !== "{}") return json(400, { errcode: "M_BAD_JSON" });
+        return json(200, { room_id: ROOM });
+      }
       if (p.endsWith("/joined_rooms")) return json(200, { joined_rooms: [ROOM] });
       if (p.includes("/state/m.room.name")) return json(200, { name: "Agent Tasks" });
       if (p.includes("/state/")) return json(404, { errcode: "M_NOT_FOUND" });
@@ -68,8 +72,15 @@ function fakeHomeserver() {
       }
       if (p.includes("/send/m.room.message/")) {
         const content = JSON.parse(body);
+        if (content.body === "hold this notice") {
+          return json(200, { status: "held", receipt_id: "notice-1", release_at: "2026-12-07T13:30:00+00:00" });
+        }
         sent.push(content);
-        return json(200, { event_id: addEvent("m.room.message", USER, content).event_id });
+        const event_id = addEvent("m.room.message", USER, content).event_id;
+        if (content.body === "post this with its push held") {
+          return json(200, { event_id, notification_status: "held", receipt_id: "notice-2", release_at: "2026-12-07T13:30:00+00:00" });
+        }
+        return json(200, { event_id });
       }
       if (p.includes("/send/m.reaction/")) {
         return json(200, { event_id: addEvent("m.reaction", USER, JSON.parse(body)).event_id });
@@ -138,6 +149,17 @@ test("parsers: tag, signature, markdown, reaction key", { skip: !HAS_SDK && "mcp
   assert.match(html, /<a href="https:\/\/x\.y\/z">docs<\/a>/);
   assert.match(html, /<pre><code class="language-sh">echo hi<\/code><\/pre>/);
   assert.match(html, /&lt;script&gt;/, "HTML is escaped, never passed through");
+});
+
+test("join_room posts an empty JSON object", { skip: !HAS_SDK && "mcp/matrix deps not installed" }, async (t) => {
+  const hs = fakeHomeserver();
+  const base = await startServer(hs.server);
+  const { client, call } = await connectClient(base);
+  t.after(async () => {
+    await client.close();
+    hs.server.close();
+  });
+  assert.equal((await call("join_room", { room: ROOM })).room_id, ROOM);
 });
 
 test("matrix MCP: enriched reads, unread from marker, reactions, threads, search", { skip: !HAS_SDK && "mcp/matrix deps not installed" }, async (t) => {
@@ -230,6 +252,15 @@ test("matrix MCP: enriched reads, unread from marker, reactions, threads, search
   const plainReply = await call("post_message", { room_id: ROOM, text: "ok", reply_to: e5.event_id });
   assert.ok(plainReply.event_id);
   assert.deepEqual(hs.sent.at(-1)["m.relates_to"], { "m.in_reply_to": { event_id: e5.event_id } });
+  const held = await call("post_message", { room_id: ROOM, text: "hold this notice" });
+  assert.equal(held.status, "held");
+  assert.equal(held.receipt_id, "notice-1");
+  assert.equal(held.release_at, "2026-12-07T13:30:00+00:00");
+  assert.equal(held.event_id, undefined);
+  const shared = await call("post_message", { room_id: ROOM, text: "post this with its push held" });
+  assert.equal(shared.notification_status, "held");
+  assert.equal(shared.receipt_id, "notice-2");
+  assert.match(shared.event_id, /^\$/);
 
   const found = await call("search_messages", { room_id: ROOM, contains: "blocked" });
   assert.equal(found.count, 1);

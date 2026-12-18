@@ -11,9 +11,11 @@ Exposes:
   - the admin dashboard at /
 """
 
+import asyncio
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import secrets as pysecrets
@@ -27,7 +29,7 @@ from datetime import datetime, timezone
 import chromadb
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
@@ -43,6 +45,16 @@ _ack_spec.loader.exec_module(_ack_module)
 DATA_DIR = os.environ.get("HEARTH_DATA_DIR", "./data")
 inbox_acknowledgements = _ack_module.Acknowledgements(os.path.join(DATA_DIR,'inbox-acknowledgements.sqlite3'))
 HOMESERVER_URL = os.environ.get("HEARTH_HOMESERVER_URL", "")
+_notification_spec = importlib.util.spec_from_file_location(
+    "hearth_notification_window", os.path.join(os.path.dirname(__file__), "notification_window.py"))
+_notifications = importlib.util.module_from_spec(_notification_spec)
+_notification_spec.loader.exec_module(_notifications)
+notification_store = _notifications.NotificationStore(os.path.join(DATA_DIR, "notifications.sqlite3"))
+RAD_MATRIX_ID = os.environ.get("HEARTH_RAD_MATRIX_USER_ID", "")
+DIGEST_ROOM = os.environ.get("HEARTH_NOTIFICATION_DIGEST_ROOM_ID", "")
+DIGEST_TOKEN = os.environ.get("HEARTH_NOTIFICATION_DIGEST_TOKEN", "")
+RAD_NOTIFICATION_ROOMS = frozenset(os.environ.get("HEARTH_RAD_NOTIFICATION_ROOMS", "").split())
+notification_log = logging.getLogger("hearth.notification_window")
 APP_VERSION = os.environ.get("HEARTH_MEMORY_VERSION", "0.8.0")
 BUILD_COMMIT = os.environ.get("HEARTH_MEMORY_BUILD_COMMIT", "unknown")
 SCHEMA_VERSION = "1+checkpoints+relay+supersession+imports+retract+consolidation+compaction+idempotency"
@@ -2166,11 +2178,123 @@ async def lifespan(app: FastAPI):
     migrate_legacy_metadata()
     if CONSOLIDATE_AGENT_WINGS:
         run_consolidation(_roster())
-    async with mcp.session_manager.run():
-        yield
+    digest_worker = None
+    if any((RAD_MATRIX_ID, DIGEST_ROOM, DIGEST_TOKEN)):
+        if not (RAD_MATRIX_ID.startswith("@") and ":" in RAD_MATRIX_ID
+                and DIGEST_ROOM.startswith("!") and DIGEST_TOKEN and HOMESERVER_URL):
+            raise RuntimeError("Configure the notification recipient, digest room, digest sender and Matrix upstream together.")
+        notification_store.initialize(_notification_source, RAD_MATRIX_ID, DIGEST_ROOM)
+        digest_worker = asyncio.create_task(_notification_digest_worker())
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        if digest_worker:
+            digest_worker.cancel()
+            await asyncio.gather(digest_worker, return_exceptions=True)
 
 
 app = FastAPI(title="hearth-memory", lifespan=lifespan)
+
+
+def _notification_source():
+    source = _drawer_detail(_notifications.SOURCE_DRAWER)
+    if not source or source.get("wing") != "climatecentral-it" or source.get("room") != "preferences":
+        raise RuntimeError("The notification window source drawer is missing from Hearth Memory.")
+    return {key: source.get(key, "") for key in ("drawer_id", "content", "source", "added_by", "created_at")}
+
+
+def _matrix_notifications():
+    domain = RAD_MATRIX_ID.partition(":")[2]
+    agents = {f"@{agent}:{domain}" for agent in _roster()} - {RAD_MATRIX_ID}
+    return _notifications.MatrixNotifications(
+        notification_store, HOMESERVER_URL, RAD_MATRIX_ID, agents, RAD_NOTIFICATION_ROOMS)
+
+
+async def _notification_digest_worker():
+    async with httpx.AsyncClient(timeout=15) as client:
+        async def send(key, body):
+            return await _matrix_notifications().send_digest(client, DIGEST_TOKEN, DIGEST_ROOM, key, body)
+
+        while True:
+            try:
+                await notification_store.release(datetime.now(timezone.utc), send)
+            except Exception as error:
+                # Never include an upstream response, token, or notification body in logs.
+                notification_log.warning("Digest remains pending after %s", type(error).__name__)
+            await asyncio.sleep(5)
+
+
+@app.api_route("/_matrix/client/{version}/rooms/{room}/send/{event_type}/{txn}",
+               methods=["PUT", "OPTIONS"], include_in_schema=False)
+async def matrix_notification_send(version: str, room: str, event_type: str, txn: str, request: Request):
+    cors = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "PUT, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Hearth-Held-Receipt",
+            "Cache-Control": "no-store"}
+
+    def reply(result):
+        if result.is_success and request.headers.get("x-hearth-held-receipt") != "1":
+            payload = result.json()
+            if payload.get("status") == "held":
+                return JSONResponse({**payload, "errcode": "M_HEARTH_HELD",
+                                     "error": "Hearth held this notice for the recipient's private digest."},
+                                    status_code=409, headers=cors)
+        return Response(result.content, result.status_code, headers=cors, media_type="application/json")
+
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=cors)
+    if version not in {"r0", "v3"} or not RAD_MATRIX_ID:
+        return reply(_notifications.matrix_error(503, "Hearth notification routing is unavailable."))
+    token = bearer(request)
+    if not token:
+        return reply(_notifications.matrix_error(401, "Matrix authentication is required.", "M_MISSING_TOKEN"))
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > 96_000:
+            return reply(_notifications.matrix_error(413, "Matrix message exceeds the size limit.", "M_TOO_LARGE"))
+    try:
+        content = json.loads(data)
+        if not isinstance(content, dict):
+            raise ValueError("Expected a JSON object.")
+    except ValueError:
+        return reply(_notifications.matrix_error(400, "Expected a Matrix event content object.", "M_BAD_JSON"))
+    try:
+        query = {key: request.query_params[key] for key in ("user_id", "ts") if key in request.query_params}
+        async with httpx.AsyncClient(timeout=15, params=query) as client:
+            return reply(await _matrix_notifications().post(
+                client, token, version, room, event_type, txn, content, datetime.now(timezone.utc)))
+    except (httpx.HTTPError, ValueError, KeyError):
+        return reply(_notifications.matrix_error(502, "The Matrix send could not be confirmed."))
+
+
+def _notification_owner(request):
+    session = SESSIONS.get(request.cookies.get(SESSION_COOKIE, ""), {})
+    return bool(RAD_MATRIX_ID and session.get("auth_kind") == "matrix"
+                and session_principal(request) == _principal() == RAD_MATRIX_ID)
+
+
+@app.get("/api/decisions/notification-window")
+def api_notification_window(request: Request, before: int = 2**63 - 1):
+    if not _notification_owner(request):
+        raise HTTPException(403, "Sign in as the notification recipient to view this decision.")
+    return {**notification_store.decision(), "after_hours": notification_store.after_hours(),
+            "held": notification_store.held_page(before)}
+
+
+@app.put("/api/decisions/notification-window")
+async def api_configure_notification_window(request: Request):
+    if not (_notification_owner(request) and _same_origin(request)):
+        raise HTTPException(403, "Only the notification recipient can change this decision.")
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != set(_notifications.Window().as_dict()):
+            raise ValueError("Provide the complete notification window settings.")
+        window = _notifications.Window(**body)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    notification_store.configure(window)
+    return window.as_dict()
 
 
 @app.middleware("http")

@@ -30,7 +30,8 @@ if (!help) {
   fs.mkdirSync(target, { recursive: true });
   for (const item of [
     ".env.example", "cli", "config", "docs", "mcp", "docker-compose.yml",
-    "docker-compose.expose.yml", "docker-compose.expose-memory.yml", "LICENSE",
+    "docker-compose.expose.yml", "docker-compose.expose-memory.yml",
+    "docker-compose.expose-notifications.yml", "integrations/windows/stage-notification-watcher.ps1", "LICENSE",
     "PROJECT.md", "README.md",
   ]) {
     if (existingDeployment && item === "config") continue;

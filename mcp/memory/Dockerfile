@@ -16,6 +16,7 @@ COPY commons_files.py librarian.py .
 COPY glossary.py .
 COPY journal.py .
 COPY oauth.py .
+COPY notification_window.py .
 COPY dashboard-watchers.json .
 COPY hearth2 ./hearth2
 COPY static ./static

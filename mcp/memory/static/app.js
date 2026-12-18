@@ -169,7 +169,9 @@ function stamp() {
 }
 function startAutoRefresh() {
   stopAutoRefresh();
-  state.refreshTimer = setInterval(() => { if (document.visibilityState === "visible") render(); }, 5 * 60 * 1000);
+  state.refreshTimer = setInterval(() => {
+    if (document.visibilityState === "visible" && !$("view").querySelector("form[data-unsaved]")) render();
+  }, 5 * 60 * 1000);
 }
 function stopAutoRefresh() { if (state.refreshTimer) clearInterval(state.refreshTimer); state.refreshTimer = null; }
 
