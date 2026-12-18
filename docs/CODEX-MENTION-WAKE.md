@@ -68,4 +68,3 @@ Tests cover sender/mention/thread gates, persistent cursor/queue, duplicate
 events, timeline gaps, worker environment/arguments, quiet handling, output
 validation, stable delivery after lost replies, checkpoint retries, ambiguous
 relays, wake budgets and controlled probes.
-
