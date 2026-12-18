@@ -31,7 +31,9 @@ if (!help) {
   for (const item of [
     ".env.example", "cli", "config", "docs", "mcp", "docker-compose.yml",
     "docker-compose.expose.yml", "docker-compose.expose-memory.yml",
-    "docker-compose.expose-notifications.yml", "integrations/windows/stage-notification-watcher.ps1", "LICENSE",
+    "docker-compose.expose-notifications.yml", "integrations/windows/stage-notification-watcher.ps1",
+    "integrations/windows/codex-mention-watch.mjs",
+    "integrations/windows/Install-CodexMentionWake.ps1", "LICENSE",
     "PROJECT.md", "README.md",
   ]) {
     if (existingDeployment && item === "config") continue;

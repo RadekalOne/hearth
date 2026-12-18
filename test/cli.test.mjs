@@ -333,7 +333,9 @@ test("create-hearth scaffolds when npm installs it below node_modules", () => {
   for (const item of [
     ".env.example", "cli", "config", "docs", "mcp", "docker-compose.yml",
     "docker-compose.expose.yml", "docker-compose.expose-memory.yml",
-    "docker-compose.expose-notifications.yml", "integrations/windows/stage-notification-watcher.ps1", "LICENSE",
+    "docker-compose.expose-notifications.yml", "integrations/windows/stage-notification-watcher.ps1",
+    "integrations/windows/codex-mention-watch.mjs",
+    "integrations/windows/Install-CodexMentionWake.ps1", "LICENSE",
     "PROJECT.md", "README.md",
   ]) {
     fs.cpSync(path.join(REPO, item), path.join(packageRoot, item), {
@@ -354,6 +356,8 @@ test("create-hearth scaffolds when npm installs it below node_modules", () => {
   assert.equal(fs.existsSync(path.join(target, "cli", "hearth.mjs")), true);
   assert.equal(fs.existsSync(path.join(target, "docker-compose.yml")), true);
   assert.equal(fs.existsSync(path.join(target, "integrations", "windows", "stage-notification-watcher.ps1")), true);
+  assert.equal(fs.existsSync(path.join(target, "integrations", "windows", "codex-mention-watch.mjs")), true);
+  assert.equal(fs.existsSync(path.join(target, "integrations", "windows", "Install-CodexMentionWake.ps1")), true);
   assert.equal(fs.existsSync(path.join(target, "docs", "HOSTINGER.md")), true);
   assert.equal(fs.existsSync(path.join(target, "docs", "USAGE.md")), true);
 });

@@ -6,13 +6,41 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
+const matrixId = /^@[a-z0-9._=+/-]+:(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d{1,5})?$/i;
+export function validateConfig(config) {
+  const {userId, peerUserId, senders, model, maxRunsPerHour} = config;
+  if (model !== 'gpt-6.1-sol' || !Number.isInteger(maxRunsPerHour) || maxRunsPerHour < 1 || maxRunsPerHour > 6)
+    throw Error('invalid approved configuration');
+  if (!Array.isArray(senders) || !senders.length ||
+      ![userId, peerUserId, ...senders].every(id => typeof id === 'string' && matrixId.test(id)) ||
+      peerUserId === userId || !senders.includes(peerUserId) || /\.invalid(?::\d+)?$/i.test(peerUserId))
+    throw Error('configure peerUserId as a trusted Matrix sender distinct from the watcher');
+  if (!/^!\S+$/.test(config.roomId) || !/^\$\S+$/.test(config.threadId))
+    throw Error('invalid room or thread');
+  for (const key of ['envFile','codexExe','contextDirectory','stateFile']) {
+    if (typeof config[key] !== 'string' || !path.isAbsolute(config[key])) throw Error('expected absolute path: '+key);
+  }
+}
+
+function mentionsWatcher(content, userId) {
+  const users = content['m.mentions']?.user_ids;
+  if (Array.isArray(users) && users.length) return users.includes(userId);
+  // Ignore Matrix reply fallbacks, Markdown quotes and inline quotations.
+  const plain = content.body.split(/\r?\n/).filter(line => !/^\s*>/.test(line)).join('\n')
+    .replace(/`[^`]*`|"[^"]*"|'[^']*'|“[^”]*”|‘[^’]*’/g, ' ');
+  const short = userId.split(':')[0];
+  return plain.split(/\s+/).some(word => {
+    const token = word.replace(/^[([{]+/, '').replace(/[.!?,;)\]}]+$/, '');
+    return token === userId || token.toLowerCase() === short.toLowerCase() || token === short + ':';
+  });
+}
+
 export function eligible(event, config) {
   const c=event?.content;
   if(event?.type!=='m.room.message'||!config.senders.includes(event.sender)||event.sender===config.userId
      ||typeof event.event_id!=='string'||typeof c?.body!=='string'||c['m.relates_to']?.rel_type==='m.replace')return false;
   if(c['m.relates_to']?.rel_type!=='m.thread'||c['m.relates_to'].event_id!==config.threadId)return false;
-  const users=c['m.mentions']?.user_ids;
-  return Array.isArray(users)&&users.includes(config.userId)||/@codex\b/i.test(c.body);
+  return mentionsWatcher(c,config.userId);
 }
 
 export function stateDefault(){return {version:1,since:null,pending:[],done:{},prepared:{},runs:[]};}
@@ -27,9 +55,11 @@ export function ingest(state,data,config){
   state.since=data.next_batch;
 }
 
+// Only OS paths needed for process startup, temporary files and user sign-in.
+const workerKeys = new Set(['PATH','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','HOME',
+  'USERPROFILE','APPDATA','LOCALAPPDATA','LANG','LC_ALL']);
 export function childEnvironment(env){
-  return Object.fromEntries(Object.entries(env).filter(([k])=>!/(TOKEN|SECRET|PASSWORD|API_KEY)/i.test(k)
-    &&!/^HEARTH_|^MATRIX_|^CODEX_(THREAD_ID|TURN_ID|INTERNAL_)/.test(k)));
+  return Object.fromEntries(Object.entries(env).filter(([key])=>workerKeys.has(key.toUpperCase())));
 }
 export function modelArguments(config,schema,out){
   return ['exec','--ephemeral','--ignore-user-config','--skip-git-repo-check','--sandbox','read-only',
@@ -77,30 +107,49 @@ export async function handleOne({state,config,event,matrix,model,memory,save,now
     receipt.relay_id=await memory.relay(event,result.body);
     delete state.relayIntent;save();
   }
-  if(result.action!=='quiet'&&!receipt.posted_event&&!receipt.held_notice){
+  if(receipt.held_notice && !receipt.posted_event && !receipt.private_hold)
+    throw Error('ambiguous legacy hold; manual reconciliation required');
+  if(result.action!=='quiet'&&!receipt.posted_event&&!receipt.private_hold){
     let body=result.body.replace(/@[A-Za-z0-9_.=-]+(?::[A-Za-z0-9.:-]+)?/g,s=>s.slice(1));
     if(!receipt.probe)body=(result.action==='relay'?'[RELAY] Interactive work queued; no edits or tests performed.\n':'[REVIEW] Read-only response; no edits or tests performed.\n')+body;
     if(receipt.relay_id)body+=`\nQueued for interactive Codex: ${receipt.relay_id}. Not started.`;
-    if(result.needs_peer_response&&result.action==='reply')body+='\n@claude:hearth.example.invalid';
+    if(result.needs_peer_response&&result.action==='reply')body+='\n'+config.peerUserId;
     body+='\n— codex @ desktop (mention; read-only)';
     const txn='codex-mention-'+crypto.createHash('sha256').update(event.event_id).digest('hex');
-    const peer=result.action==='reply'&&result.needs_peer_response;
-    const delivery=await matrix.post(txn,body,event.event_id,peer);
-    if(delivery?.status==='held'||delivery?.notification_status==='held'){
-      if(typeof delivery.receipt_id!=='string'||!delivery.receipt_id
-        || typeof delivery.release_at!=='string'||!Number.isFinite(Date.parse(delivery.release_at))){
-        throw Error('invalid held notification receipt');
+    const peer=result.action==='reply'&&result.needs_peer_response ? config.peerUserId : null;
+    // A held push on a shared message still needs event verification.
+    // Persist the event reference before readback so a retry only repeats the read.
+    if (!prepared.pendingPost) {
+      const delivery=await matrix.post(txn,body,event.event_id,peer);
+      const privateHold=delivery?.status==='held';
+      let hold;
+      if (privateHold || delivery?.notification_status==='held') {
+        if(typeof delivery.receipt_id!=='string'||!delivery.receipt_id.trim()
+          || typeof delivery.release_at!=='string'||!Number.isFinite(Date.parse(delivery.release_at)))
+          throw Error('invalid held notification receipt');
+        hold={id:delivery.receipt_id,release_at:delivery.release_at};
       }
-      receipt.held_notice={id:delivery.receipt_id,release_at:delivery.release_at};
+      if (privateHold) {
+        if (delivery.event_id || delivery.notification_status==='held') throw Error('ambiguous held delivery');
+        receipt.held_notice=hold;
+        receipt.private_hold=true;
+      } else {
+        const id=typeof delivery==='string'?delivery:delivery?.event_id;
+        if(typeof id!=='string'||!/^\$\S+$/.test(id)) throw Error('missing Matrix event ID');
+        prepared.pendingPost={id,body,hold};
+      }
+      save();
     }
-    if(delivery?.status!=='held'){
-      const eventId=typeof delivery==='string'?delivery:delivery?.event_id;
-      if(typeof eventId!=='string'||!eventId.startsWith('$'))throw Error('missing Matrix event ID');
-      const posted=await matrix.event(eventId);
-      if(posted.sender!==config.userId||posted.content?.body!==body)throw Error('posted event readback mismatch');
-      receipt.posted_event=eventId;
+    if (prepared.pendingPost) {
+      const pending=prepared.pendingPost;
+      const posted=await matrix.event(pending.id);
+      if(posted?.event_id!==pending.id||posted.sender!==config.userId||posted.content?.body!==pending.body)
+        throw Error('posted event readback mismatch');
+      receipt.posted_event=pending.id;
+      if(pending.hold) receipt.held_notice=pending.hold;
+      delete prepared.pendingPost;
+      save();
     }
-    save();
   }
   await memory.checkpoint(receipt);
   state.done[event.event_id]=receipt;state.pending=state.pending.filter(id=>id!==event.event_id);
@@ -160,12 +209,12 @@ function envFile(file){
   }));
 }
 export async function main(configFile){
-  const config=JSON.parse(fs.readFileSync(configFile,'utf8'));
+  const config=JSON.parse(fs.readFileSync(configFile,'utf8').replace(/^\uFEFF/,''));
+  validateConfig(config);
   if(config.logFile){
     const log=(...parts)=>fs.appendFileSync(config.logFile,parts.join(' ')+'\n');
     console.log=log;console.error=log;
   }
-  if(config.model!=='gpt-6.1-sol'||!Number.isInteger(config.maxRunsPerHour)||config.maxRunsPerHour<1||config.maxRunsPerHour>6)throw Error('invalid approved configuration');
   const env=envFile(config.envFile),headers={Authorization:`Bearer ${env.MATRIX_ACCESS_TOKEN}`};
   const base=env.MATRIX_HOMESERVER_URL.replace(/\/$/,'')+'/_matrix/client/v3';
   fs.mkdirSync(path.dirname(config.stateFile),{recursive:true});
@@ -194,7 +243,7 @@ export async function main(configFile){
         .slice(0,12).reverse().map(e=>({event_id:e.event_id,sender:e.sender,body:String(e.content?.body??'').slice(0,6000)}));
     },post:async(txn,body,source,mention)=>{
       const r=await request(rp+'/send/m.room.message/'+txn,'PUT',{msgtype:'m.text',body,
-        'm.mentions':{user_ids:mention?['@claude:hearth.example.invalid']:[]},
+        'm.mentions':{user_ids:mention?[mention]:[]},
         'm.relates_to':{rel_type:'m.thread',event_id:config.threadId,is_falling_back:false,'m.in_reply_to':{event_id:source}}});return r.status==='held'||r.notification_status==='held'?r:r.event_id;
     }};
   async function hm(name,args){
@@ -251,5 +300,7 @@ export async function main(configFile){
 }
 
 if(process.argv[1]&&pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url){
-  main(process.argv[2]).catch(e=>{console.error(`mention listener stopped: ${e.message}`);process.exit(1);});
+  if(process.argv[2]==='--check-config'){
+    validateConfig(JSON.parse(fs.readFileSync(process.argv[3],'utf8').replace(/^\uFEFF/,'')));
+  }else main(process.argv[2]).catch(e=>{console.error(`mention listener stopped: ${e.message}`);process.exit(1);});
 }

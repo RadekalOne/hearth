@@ -1,60 +1,38 @@
 param(
-    [Parameter(Mandatory = $true)][string]$SourcePath,
-    [Parameter(Mandatory = $true)][string]$StagedPath
+  [Parameter(Mandatory=$true)][string]$SourcePath,
+  [Parameter(Mandatory=$true)][string]$StagedPath
 )
-
-$ErrorActionPreference = 'Stop'
-$source = Get-Item -LiteralPath $SourcePath
-$staged = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StagedPath)
-if ([System.IO.Path]::GetExtension($staged) -ne '.mjs' -or (Test-Path -LiteralPath $staged)) {
-    throw 'Use a new .mjs staging file. The installed watcher is left in place.'
+$ErrorActionPreference='Stop'
+$staged=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StagedPath)
+if ([IO.Path]::GetExtension($staged) -ne '.mjs' -or (Test-Path -LiteralPath $staged)) {
+  throw 'Use a new .mjs staging path. The installed watcher is left in place.'
 }
-
-function Replace-Once([string]$Code, [string]$Old, [string]$New) {
-    $Old = $Old -replace '\r\n', [string][char]10
-    $New = $New -replace '\r\n', [string][char]10
-    $index = $Code.IndexOf($Old, [StringComparison]::Ordinal)
-    if ($index -lt 0 -or $Code.IndexOf($Old, $index + $Old.Length, [StringComparison]::Ordinal) -ge 0) {
-        throw 'The installed watcher does not match the reviewed receipt adapter. Review its version before migrating.'
-    }
-    return $Code.Remove($index, $Old.Length).Insert($index, $New)
+function Read-Module([string]$File) {
+  $item=Get-Item -LiteralPath $File
+  return ([IO.File]::ReadAllText($item.FullName) -replace '\r\n', [string][char]10)
 }
-
-$code = [System.IO.File]::ReadAllText($source.FullName) -replace '\r\n', [string][char]10
-$code = Replace-Once $code "if(result.action!=='quiet'&&!receipt.posted_event){" "if(result.action!=='quiet'&&!receipt.posted_event&&!receipt.held_notice){"
-$before = @'
-    const postedId=await matrix.post(txn,body,event.event_id,peer);
-    const posted=await matrix.event(postedId);
-    if(posted.sender!==config.userId||posted.content?.body!==body)throw Error('posted event readback mismatch');
-    receipt.posted_event=postedId;
-'@
-$after = @'
-    const delivery=await matrix.post(txn,body,event.event_id,peer);
-    if(delivery?.status==='held'||delivery?.notification_status==='held'){
-      if(typeof delivery.receipt_id!=='string'||!delivery.receipt_id
-        || typeof delivery.release_at!=='string'||!Number.isFinite(Date.parse(delivery.release_at))){
-        throw Error('invalid held notification receipt');
-      }
-      receipt.held_notice={id:delivery.receipt_id,release_at:delivery.release_at};
-    }
-    if(delivery?.status!=='held'){
-      const eventId=typeof delivery==='string'?delivery:delivery?.event_id;
-      if(typeof eventId!=='string'||!eventId.startsWith('$'))throw Error('missing Matrix event ID');
-      const posted=await matrix.event(eventId);
-      if(posted.sender!==config.userId||posted.content?.body!==body)throw Error('posted event readback mismatch');
-      receipt.posted_event=eventId;
-    }
-'@
-$code = Replace-Once $code $before $after
-$code = Replace-Once $code '});return r.event_id;' "});return r.status==='held'||r.notification_status==='held'?r:r.event_id;"
-$code = Replace-Once $code 'event_id:config.threadId,is_falling_back:true' 'event_id:config.threadId,is_falling_back:false'
-$code = Replace-Once $code "headers:{...headers,'Content-Type':'application/json'}" "headers:{...headers,'Content-Type':'application/json','X-Hearth-Held-Receipt':'1'}"
-$stream = [System.IO.File]::Open($staged, [System.IO.FileMode]::CreateNew)
+$source=Read-Module $SourcePath
+$reviewed=Read-Module (Join-Path $PSScriptRoot 'codex-mention-watch.mjs')
+# Accept only the two audited desktop versions, the original public snapshot
+# and the bundled watcher itself. Unknown local changes require manual review.
+$known=@(
+  'ce6e20a7ba4f9e1ffaed52a12515ef0c5c0db81f953433d15a8ff86f64fb8cd8',
+  '0dd54295e467155689acfe8c3df0c41d32c3370a79dc4be2c2bb0b2c517e0e8f',
+  '4a1f9a97e95ea298a49e97a4a6f85f8129dffadec0c9f024be71e660c103b85d'
+)
+$hash=[Security.Cryptography.SHA256]::Create()
 try {
-    $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
-    try { $writer.Write($code) } finally { $writer.Dispose() }
+  $digest=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-','')
+} finally { $hash.Dispose() }
+if ($source -cne $reviewed -and $digest -notin $known) {
+  throw 'Unrecognized watcher version. Review local changes before migrating.'
+}
+# Stage one canonical implementation instead of patching receipt logic twice.
+$stream=[IO.File]::Open($staged,[IO.FileMode]::CreateNew)
+try {
+  $bytes=[Text.Encoding]::UTF8.GetBytes($reviewed)
+  $stream.Write($bytes,0,$bytes.Length)
 } finally { $stream.Dispose() }
-
 & node --check $staged
 if ($LASTEXITCODE -ne 0) { throw 'Staged watcher failed syntax validation.' }
 Get-Item -LiteralPath $staged
