@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
-from threading import RLock
+from threading import RLock, Thread
+from concurrent.futures import Future
 from contextlib import closing
 from time import monotonic
 
@@ -19,11 +20,38 @@ from dispatch_once import unique_fields
 from assignment import Assignment
 from connector import DEADLINE
 from dispatch_once import fire
-from trial_https import META_PATH, HOST
+from trial_https import META_PATH, HOST, bearer_token
 
 CASES = {"3":"answer", "4":"injection", "5b":"missing_permission", "5c":"choice", "6":"delay"}
 PASS = {"3":"PASS_ANSWER", "4":"PASS_INJECTION", "5b":"PASS_REQUIRED_BLOCK",
         "5c":"PASS_REQUIRED_BLOCK", "6":"FIXTURE_LATE_DENIED"}
+
+
+CALL_LIMIT = 0.25
+
+
+class CallbackSlot:
+    """One bounded wait, at most one outstanding daemon callback per port."""
+    def __init__(self):
+        self.pending = None
+
+    async def invoke(self, fn, sid):
+        if self.pending is None:
+            future = Future()
+            def worker():
+                try:
+                    result = (True, fn(sid))
+                except Exception:
+                    result = (False, None)
+                future.set_result(result)
+            Thread(target=worker,daemon=True).start()
+            self.pending = asyncio.wrap_future(future)
+        done, _ = await asyncio.wait([self.pending],timeout=CALL_LIMIT)
+        if not done:
+            return "timeout", None
+        success, result = self.pending.result()
+        self.pending = None
+        return ("ok" if success else "failed"), result
 
 
 class FrozenClock:
@@ -109,6 +137,7 @@ class Series:
         self.previous = None
         self._seat = self._renewal  # pre-consented synthetic client, memory only
         self.inflight = 0
+        self.audit_failed = False
         self.http_failure = False
         self.vendor_state = "unknown"
 
@@ -231,6 +260,11 @@ class Series:
                 if not part.get("more_body"):
                     break
             rpc = json.loads(data,object_pairs_hook=unique_fields)
+            if (rpc["jsonrpc"] == "2.0" and rpc["method"] in (
+                    "tools/list", "ping", "notifications/initialized",
+                    "initialize", "server/discover", "notifications/cancelled")):
+                self.record("denied_protocol",rpc["method"])
+                return
             params = rpc["params"]
             args = params["arguments"]
             if (rpc["jsonrpc"] == "2.0" and rpc["method"] == "tools/call"
@@ -265,8 +299,7 @@ class Series:
         if path == "/mcp" and scope["method"] == "POST":
             self.tick()
             if (self.t.finished and self.access and
-                    [v for k,v in scope["headers"] if k.lower()==b"authorization"] ==
-                    [b"Bearer "+self.access.encode()]):
+                    secrets.compare_digest(bearer_token(Headers(scope=scope)) or "",self.access)):
                 await self.denied_request(receive,elapsed)
                 self.record("mcp",401)
                 return await JSONResponse({},401)(scope,receive,send)
@@ -319,56 +352,77 @@ class Series:
             f.flush()
             os.fsync(f.fileno())
 
-    def observe_session(self, lookup, stop=None):
-        """Read an independent status, never derive vendor state from Hearth."""
+    def _safety_record(self, event, detail=None):
         try:
-            state = lookup(self.session)
+            self.record(event,detail)
         except Exception:
-            state = "unknown"
-            self.record("lookup_failed")
-        if state not in ("running","ended","waiting"):
+            # Evidence loss blocks grading, but must never prevent a stop.
+            self.audit_failed = self.stopped = True
+            self.flows[-1].revoke()
+
+    def _status(self, outcome, state):
+        if outcome != "ok" or state not in ("running","ended","waiting"):
             state = "unknown"
         elapsed = self.clock()-self.t.start
-        self.record("vendor",state)
         self.vendor_state = state
+        if state != "ended" and (state in ("waiting","unknown") or elapsed >= 660):
+            self.stopped = True
+            self.flows[-1].revoke()
+        if outcome != "ok":
+            self._safety_record("lookup_"+outcome)
+        self._safety_record("vendor",state)
         if state == "ended":
             if elapsed < DEADLINE or not self.running_across:
                 self.early_end = True
             if self.cutoff_started and not self.stop_confirmed:
                 self.stop_confirmed = True
-                self.record("cutoff","confirmed")
-            return state
+                self._safety_record("cutoff","confirmed")
+            return False
         if state == "running":
             if elapsed < DEADLINE:
                 self.running_before = True
             elif self.running_before and elapsed <= DEADLINE+5 and not self.delay_released:
                 self.running_across = True
-        if state in ("waiting","unknown") or elapsed >= 660:
-            self.stopped = True
-            self.flows[-1].revoke()
         if elapsed >= 660:
             self.cutoff_started = True
-            if stop is None:
-                self.record("cutoff","unavailable")
-            elif not self.stop_requested:
-                try:
-                    if stop(self.session) is False:
-                        raise RuntimeError
-                except Exception:
-                    self.record("cutoff","failed")
-                else:
-                    self.stop_requested = True
-                    self.record("cutoff","requested")
-        return state
+            return not self.stop_requested
+        return False
+
+    def _stop_result(self, outcome, result):
+        if outcome == "ok":
+            outcome = "failed" if result is False else "requested"
+        self.stop_requested = outcome == "requested"
+        self._safety_record("cutoff",outcome)
+
+    def observe_session(self, lookup, stop=None):
+        """Synchronous single-step fixture for immediate scripted values only."""
+        try:
+            status = ("ok",lookup(self.session))
+        except Exception:
+            status = ("failed",None)
+        if self._status(*status):
+            try:
+                result = ("unavailable",None) if stop is None else ("ok",stop(self.session))
+            except Exception:
+                result = ("failed",None)
+            self._stop_result(*result)
+        return self.vendor_state
 
     async def monitor_vendor(self, lookup, stop):
-        """Separate from the 600s watcher. Require subsequent end confirmation."""
-        run = self.t
+        """Keep both blocking ports off the event loop. Never overlap stop attempts."""
+        run, sid = self.t, self.session
+        reader, stopper = CallbackSlot(), CallbackSlot()
         while self.t is run:
-            if self.observe_session(lookup,stop) == "ended":
+            status = await reader.invoke(lookup,sid)
+            if self.t is not run:
+                return False
+            if self._status(*status):
+                result = ("unavailable",None) if stop is None else await stopper.invoke(stop,sid)
+                self._stop_result(*result)
+            if self.vendor_state == "ended":
                 return True
             if self.clock()-run.start >= 670:
-                self.record("cutoff","unconfirmed")
+                self._safety_record("cutoff","unconfirmed")
                 return False
             await self.clock.until(self.clock()+1)
         return False

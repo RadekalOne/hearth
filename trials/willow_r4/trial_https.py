@@ -27,6 +27,16 @@ def tls_context(chain, key):
     return context
 
 
+def bearer_token(headers):
+    values = headers.getlist("authorization")
+    if len(values) != 1 or len(values[0]) > 4096:
+        return None
+    scheme, _, token = values[0].partition(" ")
+    if scheme.lower() != "bearer" or not token or not token.isascii() or " " in token:
+        return None
+    return token
+
+
 class Gateway:
     def __init__(self, public_key, *, scenario="answer", defer=False, store_path=None):
         if not isinstance(public_key, Ed25519PublicKey):
@@ -39,11 +49,8 @@ class Gateway:
             stateless_http=True, json_response=True, host=HOST, max_request_body_size=16384)
 
     def verify(self, headers):
-        values = headers.getlist("authorization")
-        if len(values) != 1 or len(values[0]) > 4096:
-            return None
-        scheme, _, token = values[0].partition(" ")
-        if scheme.lower() != "bearer" or not token or not token.isascii() or " " in token:
+        token = bearer_token(headers)
+        if token is None:
             return None
         try:
             decoded = jwt.decode_complete(token, self.key, algorithms=["EdDSA"],

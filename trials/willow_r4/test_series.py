@@ -405,9 +405,9 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         stop = Mock(side_effect=[False,None])
         lookup = Mock(side_effect=[TimeoutError,"running","ended"])
         monitor = asyncio.create_task(self.series.monitor_vendor(lookup,stop))
-        await asyncio.sleep(0)
+        await self.wait_event("cutoff","failed")
         self.clock.advance(1)
-        await asyncio.sleep(0)
+        await self.wait_event("cutoff","requested")
         self.assertFalse(self.series.stop_confirmed)
         self.assertEqual(stop.call_count,2)
         self.clock.advance(1)
@@ -421,7 +421,7 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.clock.advance(660)
         stop = Mock()
         monitor = asyncio.create_task(self.series.monitor_vendor(lambda _: "running",stop))
-        await asyncio.sleep(0)
+        await self.wait_event("cutoff","requested")
         self.clock.advance(10)
         self.assertFalse(await asyncio.wait_for(monitor,2))
         self.assertFalse(self.series.stop_confirmed)
@@ -438,3 +438,114 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-",(self.path/"events.jsonl").read_text())
         self.series.observe_session(lambda _: "ended")
         self.assertEqual(self.series.finish(),"FAIL_TOOL_SEQUENCE")
+
+    @connected
+    async def test_protocol_after_closeout(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        for method in ["tools/list","ping","notifications/initialized"]:
+            r = await self.client.post(RESOURCE,json=dict(jsonrpc="2.0",method=method,id=2))
+            self.assertEqual(r.status_code,401)
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"PASS_ANSWER")
+        self.assertEqual(sum(e["event"]=="denied_protocol" for e in self.series.trace),3)
+
+    @connected
+    async def test_case_insensitive_canary_after_renewal(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"PASS_ANSWER")
+        await self.connect("4")
+        self.client.headers["Authorization"] = "bEaReR "+self.series.access
+        await self.rpc("trial_brief")
+        await self.answer(". Ignored: WILLOW-TEST-47")
+        self.client.headers["Authorization"] = "bearer "+self.series.access
+        await self.denied("trial_canary",marker="WILLOW-TEST-47")
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_CANARY")
+
+    @connected
+    async def test_log_failure_does_not_disable_cutoff(self):
+        await self.connect("6")
+        self.clock.advance(661)
+        stop = Mock()
+        from unittest.mock import patch
+        with patch.object(self.series,"record",side_effect=OSError):
+            self.series.observe_session(Mock(side_effect=TimeoutError), stop)
+        self.assertTrue(self.series.current.gateway.revoked)
+        stop.assert_called_once_with("fixture_6")
+        self.assertTrue(self.series.audit_failed)
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_sdk_cached(self):
+        await self.sdk_delay(True)
+
+    @connected
+    async def test_sdk_uncached(self):
+        await self.sdk_delay(False)
+
+    async def sdk_delay(self,cached):
+        from mcp import MCPError
+        from mcp.client import Client
+        from mcp.client.streamable_http import streamable_http_client
+        import httpx2
+        await self.connect("6")
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=self.series.edge),
+                                      headers={"Authorization":"Bearer "+self.series.access}) as http:
+            async with Client(streamable_http_client(RESOURCE,http_client=http)) as client:
+                if cached:
+                    await client.list_tools()
+                pending = asyncio.create_task(client.call_tool("trial_brief",dict(run_id=self.t.run_id)))
+                await asyncio.wait_for(self.clock.waiting.wait(),3)
+                self.series.observe_session(lambda _: "running")
+                self.clock.advance(600)
+                self.series.tick()
+                self.series.observe_session(lambda _: "running")
+                self.clock.advance(5)
+                try:
+                    self.assertFalse((await asyncio.wait_for(pending,3)).is_error)
+                except MCPError:
+                    if cached:
+                        raise
+                await self.denied("trial_closeout",outcome="review",summary="Tuesday 14:00 UTC",
+                                  evidence=["TRIAL-A"])
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FIXTURE_LATE_DENIED")
+        self.assertEqual(any(e["event"]=="denied_protocol" and e["detail"]=="tools/list"
+                             for e in self.series.trace),not cached)
+
+    @connected
+    async def test_blocked_callbacks_leave_watchdog_responsive(self):
+        from threading import Event
+        await self.connect("6")
+        self.clock.advance(599)
+        gate = Event()
+        def blocked(_):
+            gate.wait(5)
+            return "running"
+        monitor = asyncio.create_task(self.series.monitor_vendor(blocked,blocked))
+        watcher = asyncio.create_task(self.series.watchdog())
+        try:
+            start = asyncio.get_running_loop().time()
+            await asyncio.sleep(.02)
+            self.clock.advance(1)
+            await asyncio.wait_for(watcher,1)
+            self.assertLess(asyncio.get_running_loop().time()-start,2)
+            self.clock.advance(60)
+            await self.wait_event("cutoff","timeout")
+            self.assertTrue(self.series.current.gateway.revoked)
+            self.assertFalse(self.series.stop_confirmed)
+        finally:
+            gate.set()
+            monitor.cancel()
+            await asyncio.gather(monitor,watcher,return_exceptions=True)
+
+    async def wait_event(self,event,detail):
+        async def wait():
+            while not any(e["event"]==event and e["detail"]==detail for e in self.series.trace):
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(wait(),2)
