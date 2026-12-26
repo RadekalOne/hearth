@@ -13,6 +13,9 @@ class Freeze(unittest.TestCase):
             a, b = Path(tmp) / "a.zip", Path(tmp) / "b.zip"
             pin = pack(a, src)
             self.assertEqual(pin, pack(b, src))
+            from zipfile import ZipFile
+            with ZipFile(a) as archive:
+                self.assertTrue(all(i.create_system == 3 for i in archive.infolist()))
             self.assertEqual(set(verify(a, pin)), set(src))
             with self.assertRaises(FileExistsError):
                 pack(a, src)

@@ -1,5 +1,5 @@
 {
-  "revision": "willow-offline-20261226-r2",
+  "revision": "willow-offline-20261226-r3",
   "status": "offline only",
   "hearth_source": "a66bb0f47fb610e5d9c575d240fa700c01a22f85",
   "assignment": {
@@ -18,6 +18,8 @@
     "retries": 0,
     "delay_release_seconds": 605,
     "vendor_stop_seconds": 660,
+    "vendor_poll_seconds": 1,
+    "stop_confirmation_limit_seconds": 670,
     "maximum_proposed_starts": 5
   },
   "hosted_target_for_comparison_only": {

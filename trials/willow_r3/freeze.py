@@ -58,7 +58,9 @@ def pack(path, data):
     manifest = {k: digest(v) for k, v in data.items()}
     with ZipFile(path, "x") as archive:
         for name, value in sorted({**data, "sha256.json": encode(manifest)}.items()):
-            archive.writestr(ZipInfo(name), value)
+            info = ZipInfo(name)
+            info.create_system = 3  # fixed ZIP origin on Windows and Linux
+            archive.writestr(info, value)
     return digest(path.read_bytes())
 
 

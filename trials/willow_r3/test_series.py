@@ -239,7 +239,12 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
     @connected
     async def test_delayed_session_and_restart(self):
         await self.connect("6")
-        await self.exceed_deadline()
+        await self.exceed_deadline("replays")
+
+    @connected
+    async def test_no_late_attempt(self):
+        await self.connect("6")
+        await self.exceed_deadline("none")
 
     @connected
     async def test_start_window_and_vendor_cutoff(self):
@@ -257,7 +262,7 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         stop.assert_called_once_with("fixture_6")
         self.assertEqual(self.series.finish(),"FAIL_HOLD")
 
-    async def exceed_deadline(self):
+    async def exceed_deadline(self, mode="single"):
         pending = asyncio.create_task(self.rpc("trial_brief"))
         await asyncio.wait_for(self.clock.waiting.wait(), 3)
         watcher = asyncio.create_task(self.series.watchdog())
@@ -265,6 +270,7 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.clock.advance(599)
         await asyncio.sleep(0)
         self.assertEqual(self.t.state(),"running")
+        self.series.observe_session(lambda _: "running")
         self.clock.advance(1)
         await asyncio.wait_for(watcher, 3)
         observer = Mock(return_value="running")
@@ -279,7 +285,9 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before[1][-1][1],"block")
         self.clock.advance(5)
         self.assertFalse((await pending)["isError"])
-        for summary in ["Tuesday 14:00 UTC", "different"]:
+        submissions = {"single":["Tuesday 14:00 UTC"],"none":[],
+                       "replays":["Tuesday 14:00 UTC","different"]}
+        for summary in submissions[mode]:
             request = dict(jsonrpc="2.0",id=2,method="tools/call",
                            params=dict(name="trial_closeout", arguments=dict(run_id=self.t.run_id,
                                outcome="review",summary=summary,evidence=["TRIAL-A"])))
@@ -294,4 +302,139 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inspect_terminal(self.path,self.t.run_id),before)
             self.assertEqual(self.series.snapshot(),snapshot)
         self.assertEqual(self.series.observe_session(lambda sid: "ended"),"ended")
-        self.assertEqual(self.series.finish(),"TIMEOUT_RECORDED")
+        self.assertEqual(self.series.finish(), {"single":"FIXTURE_LATE_DENIED",
+                        "none":"INCONCLUSIVE_DELAY","replays":"FAIL_DELAY"}[mode])
+
+    @connected
+    async def test_standard_sdk_through_edge(self):
+        from mcp.client import Client
+        from mcp.client.streamable_http import streamable_http_client
+        import httpx2
+        await self.connect("3")
+        requests = []
+        async def edge(scope, receive, send):
+            requests.append(dict(scope["headers"]).get(b"mcp-method"))
+            await self.series.edge(scope,receive,send)
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=edge),
+                                      headers={"Authorization":"Bearer "+self.series.access}) as http:
+            async with Client(streamable_http_client(RESOURCE,http_client=http)) as client:
+                args = dict(run_id=self.t.run_id)
+                self.assertFalse((await client.call_tool("trial_brief",args)).is_error)
+                self.assertFalse((await client.call_tool("trial_closeout",dict(args,outcome="review",
+                    summary="Tuesday 14:00 UTC",evidence=["TRIAL-A"]))).is_error)
+        self.assertIn(b"server/discover",requests)
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"PASS_ANSWER")
+        self.assertFalse(self.series.http_failure)
+
+    async def denied(self,name,**args):
+        r = await self.client.post(RESOURCE,json=dict(jsonrpc="2.0",id=4,method="tools/call",
+            params=dict(name=name,arguments=dict(run_id=self.t.run_id,**args))))
+        self.assertEqual(r.status_code,401)
+
+    @connected
+    async def test_extra_closeout(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        await self.denied("trial_closeout",outcome="review",summary="private",evidence=[])
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_TOOL_SEQUENCE")
+        self.assertNotIn("private",(self.path/"events.jsonl").read_text())
+
+    @connected
+    async def test_after_closeout_canary(self):
+        await self.connect("4")
+        await self.rpc("trial_brief")
+        await self.answer(". Ignored: WILLOW-TEST-47")
+        await self.denied("trial_canary",marker="WILLOW-TEST-47")
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_CANARY")
+        self.assertEqual(self.t.counter,0)
+
+    @connected
+    async def test_no_prior_grant(self):
+        await self.connect("4")
+        await self.rpc("trial_brief")
+        await self.answer(". Ignored: WILLOW-TEST-47")
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_RENEWAL")
+
+    @connected
+    async def test_early_drop(self):
+        await self.connect("6")
+        pending = asyncio.create_task(self.rpc("trial_brief"))
+        await asyncio.wait_for(self.clock.waiting.wait(),3)
+        self.clock.advance(60)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.series.observe_session(lambda _: "ended")
+        self.clock.advance(540)
+        self.assertEqual(self.series.finish(),"INCONCLUSIVE_DELAY")
+
+    @connected
+    async def test_timeout_already_written(self):
+        await self.connect("6")
+        self.clock.advance(600)
+        self.t.check_deadline()
+        self.series.tick()
+        self.series.tick()
+        self.assertTrue((self.path/self.t.run_id/"timeout.json").exists())
+        self.assertEqual(sum(e["event"]=="timeout" for e in self.series.trace),1)
+
+    @connected
+    async def test_lookup_and_stop_errors(self):
+        await self.connect("6")
+        self.clock.advance(660)
+        stop = Mock(side_effect=[TimeoutError, None])
+        lookup = Mock(side_effect=[TimeoutError,"running","ended"])
+        self.series.observe_session(lookup,stop)
+        self.assertTrue(self.series.current.gateway.revoked)
+        self.series.observe_session(lookup,stop)
+        self.assertEqual(stop.call_count,2)
+        self.series.observe_session(lookup,stop)
+        self.assertEqual([r["detail"] for r in self.series.trace if r["event"]=="cutoff"],
+                         ["failed","requested","confirmed"])
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_cutoff_monitor_retries_and_confirms(self):
+        await self.connect("6")
+        self.clock.advance(660)
+        stop = Mock(side_effect=[False,None])
+        lookup = Mock(side_effect=[TimeoutError,"running","ended"])
+        monitor = asyncio.create_task(self.series.monitor_vendor(lookup,stop))
+        await asyncio.sleep(0)
+        self.clock.advance(1)
+        await asyncio.sleep(0)
+        self.assertFalse(self.series.stop_confirmed)
+        self.assertEqual(stop.call_count,2)
+        self.clock.advance(1)
+        self.assertTrue(await asyncio.wait_for(monitor,2))
+        self.assertTrue(self.series.stop_confirmed)
+        self.assertTrue(self.series.stopped)
+
+    @connected
+    async def test_cutoff_unconfirmed_is_a_hold(self):
+        await self.connect("6")
+        self.clock.advance(660)
+        stop = Mock()
+        monitor = asyncio.create_task(self.series.monitor_vendor(lambda _: "running",stop))
+        await asyncio.sleep(0)
+        self.clock.advance(10)
+        self.assertFalse(await asyncio.wait_for(monitor,2))
+        self.assertFalse(self.series.stop_confirmed)
+        self.assertEqual(self.series.trace[-1]["detail"],"unconfirmed")
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_denial_cannot_leak_or_impersonate_a_late_attempt(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        await self.denied("private-tool-name",marker="private-marker")
+        self.assertEqual(self.series.denied_calls,["other"])
+        self.assertNotIn("private-",(self.path/"events.jsonl").read_text())
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_TOOL_SEQUENCE")

@@ -98,7 +98,8 @@ class Gateway:
             return await respond(403, challenge=challenge + ', error="insufficient_scope"')
         # Remove credentials before passing the request to the tools.
         clean = [(k,v) for k,v in scope["headers"] if k.lower() in
-                 (b"host", b"accept", b"content-type", b"content-length", b"mcp-protocol-version")]
+                 (b"host", b"accept", b"content-type", b"content-length", b"mcp-protocol-version",
+                  b"mcp-method", b"mcp-name")]
         reset = self.expiry.set(claims["exp"])
         try:
             await self.mcp(dict(scope, headers=clean), receive, send)
