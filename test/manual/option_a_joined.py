@@ -10,7 +10,8 @@ import time
 from option_a_live_sign_in import (CLIENT_ID, IDLE_SECONDS, MAX_POLLS, WINDOW_SECONDS,
                                    SignInReceipt, WorkspaceBinding, private_sign_in_socket)
 from option_a_sign_in import USERCODE, POLL, EXCHANGE, SignInRoute
-from option_a_setup import (JOINED_LABEL, AccountBinding, DockerEnrollment, SetupRefused, _docker,
+from option_a_setup import (JOINED_LABEL, WATCHDOG_CLEANUP_SECONDS, AccountBinding,
+                            DockerEnrollment, SetupRefused, _docker,
                             _registered, account_status, bounded_enrollment, fixture_upstream)
 from option_a_sign_in_acceptance import WORKSPACE, _fake_token
 
@@ -162,7 +163,7 @@ def exercise(root, case, receipt, mock, route, port, channel, auth):
         probe_memory(cid)
         if case == 'cutoff':
             # Remain idle until the independent process removes the live fixture.
-            port.watchdog.wait(timeout=23)
+            port.watchdog.wait(timeout=port.watchdog_seconds + WATCHDOG_CLEANUP_SECONDS + 5)
             outcome = json.loads(port.receipt.with_suffix('.outcome').read_text())
             assert outcome == {'cid':cid, 'removed':True} and not mock.calls
             assert not _registered(port.attempt)

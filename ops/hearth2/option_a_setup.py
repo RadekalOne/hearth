@@ -21,6 +21,7 @@ CONFIG_HASH = '50983c4dcb4e433c18c3fa9243ca75d46d13591063545c061fcdf2c1dabd4721'
 BRIDGE_HASH = '3189a4b00d342bd9ed30928266828fbff981aa043f67fd38cd8342e9d9e94546'
 FIXTURE_HASH = '15e2073c5bcf2dafc6a73268f2a4579d725cf9378abf652d9b3aea33ca8a7621'
 MARKER = 'HEARTH-RECEIPT-16NOV'
+WATCHDOG_CLEANUP_SECONDS = 60
 DOCKER = ('/usr/bin/docker', '--host=unix:///var/run/docker.sock')
 CID = re.compile(r'[a-f0-9]{64}')
 ATTEMPT = re.compile(r'hearth\.entitlement\.proof=option-a-[a-f0-9]{32}')
@@ -145,28 +146,43 @@ def _registered(attempt, *, timeout=8):
 def _remove_owned(cid, attempt, *, watchdog=False):
     if not CID.fullmatch(cid) or not ATTEMPT.fullmatch(attempt):
         return False
-    # The independent cutoff has 3 bounded rounds of lookup, removal and proof.
-    lookup_timeout = 1 if watchdog else 8
-    for _ in range(3 if watchdog else 1):
+    deadline = time.monotonic() + WATCHDOG_CLEANUP_SECONDS if watchdog else None
+
+    def timeout(limit):
+        if deadline is None:
+            return limit
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('staging cleanup', WATCHDOG_CLEANUP_SECONDS)
+        return min(limit, remaining)
+
+    while True:
         try:
-            matches = _registered(attempt, timeout=lookup_timeout)
+            matches = _registered(attempt, timeout=timeout(8))
             if matches and matches != [cid]:
                 return False
             if matches:
                 try:
-                    _docker('rm', '-f', cid, check=False, timeout=3 if watchdog else 5)
+                    _docker('rm', '-f', cid, check=False, timeout=timeout(3 if watchdog else 5))
                 except subprocess.TimeoutExpired:
                     # A lost reply can still mean removal succeeded.
                     pass
             remaining = _docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + cid,
-                                timeout=lookup_timeout).stdout.strip()
+                                timeout=timeout(8)).stdout.strip()
             if not remaining:
                 return True
             if not matches:
                 return False
         except (OSError, subprocess.SubprocessError):
-            continue
-    return False
+            pass
+        if deadline is None:
+            return False
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(1, left))
+        if time.monotonic() >= deadline:
+            return False
 
 
 JOINED_LABEL = 'hearth.option-a.joined-seconds'
@@ -297,7 +313,11 @@ os.execve('/opt/codex', ['/opt/codex','-c','forced_login_method="chatgpt"',
             raise SetupRefused('watchdog_identity_unconfirmed')
         if watchdog.poll() is None:
             watchdog.terminate()
-        watchdog.wait(timeout=4)
+        try:
+            watchdog.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            watchdog.kill()
+            watchdog.wait(timeout=4)
 
 
 def _watchdog(cid, attempt, path, device, inode, ready, outcome, seconds):

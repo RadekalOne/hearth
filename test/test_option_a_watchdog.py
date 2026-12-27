@@ -1,6 +1,7 @@
 """Local staging stand-ins only. Never invoke Docker or a native client."""
 import json
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -24,7 +25,10 @@ class WatchdogTests(unittest.TestCase):
         self.enterContext(socket.socket(socket.AF_UNIX)).bind(str(self.path))
         self.enterContext(patch.object(setup.os, 'geteuid', return_value=0))
         self.enterContext(patch.object(setup.os, 'uname', return_value=Mock(nodename='srv2065995')))
-        self.enterContext(patch.object(setup.time, 'sleep'))
+        self.now = 0
+        clock = self.enterContext(patch.object(setup, 'time'))
+        clock.monotonic.side_effect = lambda: self.now
+        clock.sleep.side_effect = self.advance
         self.enterContext(patch.object(setup, '_docker', side_effect=self.docker))
         self.marker = ''
         self.owner = CID
@@ -33,6 +37,9 @@ class WatchdogTests(unittest.TestCase):
         self.timeouts = 0
         self.proof_unavailable = False
         self.after_timeout = lambda: None
+
+    def advance(self, seconds):
+        self.now += seconds
 
     def docker(self, *args, **kwargs):
         if args[0] == 'inspect':
@@ -50,6 +57,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(args, ('rm', '-f', CID))
         self.removals += 1
         if self.removals <= self.timeouts:
+            self.advance(kwargs['timeout'])
             self.after_timeout()
             raise subprocess.TimeoutExpired('rm', 5)
         self.present = False
@@ -99,9 +107,43 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.removals, 2)
 
     def test_persistent_timeout_preserves_socket(self):
-        self.timeouts = 10
+        self.timeouts = 100
         self.assertFalse(self.cutoff())
-        self.assertEqual(self.removals, 3)
+        self.assertGreater(self.removals, 1)
+        self.assertEqual(self.now, 90 + 60)
+
+    def test_slow_lookup_uses_remaining_budget_and_never_removes_after_expiry(self):
+        waits = []
+
+        def stalled(*args, timeout, **kwargs):
+            self.assertEqual(args[0], 'ps')
+            waits.append(timeout)
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired('ps', timeout)
+
+        with patch.object(setup, '_docker', side_effect=stalled):
+            self.assertFalse(setup._remove_owned(CID, ATTEMPT, watchdog=True))
+        self.assertEqual(waits[0], 8)
+        self.assertLess(waits[-1], 8)
+        self.assertEqual(self.now, 60)
+
+    def test_lookup_returning_at_budget_boundary_cannot_trigger_removal(self):
+        def late_lookup(*args, timeout, **kwargs):
+            self.assertEqual(args[0], 'ps')
+            self.advance(timeout)
+            if self.now < 60:
+                raise subprocess.TimeoutExpired('ps', timeout)
+            return Mock(stdout=CID)
+
+        with patch.object(setup, '_docker', side_effect=late_lookup):
+            self.assertFalse(setup._remove_owned(CID, ATTEMPT, watchdog=True))
+        self.assertEqual(self.now, 60)
+
+    def test_instant_errors_are_paced_until_budget_expires(self):
+        with patch.object(setup, '_docker', side_effect=OSError) as docker:
+            self.assertFalse(setup._remove_owned(CID, ATTEMPT, watchdog=True))
+        self.assertEqual(self.now, 60)
+        self.assertLessEqual(docker.call_count, 60)
 
     def test_lost_reply_confirmed_absent(self):
         self.timeouts = 1
@@ -121,8 +163,8 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.removals, 1)
 
     def test_failed_arm_reaps_child_only_after_confirmed_absence(self):
-        for confirmed in (False, True):
-            with self.subTest(confirmed=confirmed):
+        for confirmed, resistant in [(False, True), (True, False), (True, True)]:
+            with self.subTest(confirmed=confirmed, resistant=resistant):
                 channel = Mock(socket_path=self.path)
                 port = object.__new__(setup.DockerEnrollment)
                 port.socket, port.cid, port.attempt = self.path, CID, ATTEMPT
@@ -137,8 +179,13 @@ class WatchdogTests(unittest.TestCase):
                     return confirmed
 
                 port.remove = remove
-                with subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)']) as child:
+                program = ('import time, signal; '
+                           + ('signal.signal(signal.SIGTERM, signal.SIG_IGN); ' if resistant else '')
+                           + 'print("ready", flush=True); time.sleep(30)')
+                with subprocess.Popen([sys.executable, '-I', '-c', program],
+                                      stdout=subprocess.PIPE) as child:
                     try:
+                        self.assertEqual(child.stdout.readline(), b'ready\n')
                         with patch.object(subprocess, 'Popen', return_value=child), \
                                 patch.object(setup, 'time') as clock:
                             clock.monotonic.side_effect = [0, 4]
@@ -148,6 +195,52 @@ class WatchdogTests(unittest.TestCase):
                                     self.fail('unarmed')
                         port.start.assert_not_called()
                         self.assertEqual(child.returncode is not None, confirmed)
+                        if confirmed and resistant:
+                            self.assertEqual(child.returncode, -signal.SIGKILL)
                     finally:
                         if child.poll() is None:
                             child.kill()
+
+
+class SlowDaemonTests(unittest.TestCase):
+    """Real process delays and CLI timeouts, with only a temporary Python script."""
+    def check_recovery(self, scenario):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        script = root / 'standin.py'
+        script.write_text("""
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).parent
+scenario, cid, command, *args = sys.argv[1:]
+started = root / 'started'
+removed = root / 'removed'
+if not started.exists():
+    started.write_text(str(time.monotonic()))
+if scenario == 'startup':
+    time.sleep(max(0, 4 - (time.monotonic() - float(started.read_text()))))
+if scenario == 'restart' and time.monotonic() - float(started.read_text()) < 1:
+    sys.exit(1)
+if command == 'ps':
+    if scenario == 'slow':
+        time.sleep(1.5)
+    if not removed.exists():
+        print(cid)
+elif command == 'rm' and args == ['-f', cid]:
+    removed.touch(exist_ok=False)
+else:
+    sys.exit(2)
+""", encoding='utf-8')
+        with patch.object(setup, 'DOCKER', (sys.executable, '-I', str(script), scenario, CID)):
+            self.assertTrue(setup._remove_owned(CID, ATTEMPT, watchdog=True))
+        self.assertTrue((root / 'removed').exists())
+
+    def test_lookups_take_one_and_a_half_seconds(self):
+        self.check_recovery('slow')
+
+    def test_daemon_needs_four_seconds_to_answer(self):
+        self.check_recovery('startup')
+
+    def test_daemon_errors_immediately_for_one_second(self):
+        self.check_recovery('restart')

@@ -16,7 +16,9 @@ The joined watchdog starts before container startup. Its 600 seconds cover the 3
 
 Before arming for 6 or 600 seconds, the watchdog checks the exact staging container for both HEARTH_JOINED_MOCK=1 and the matching hearth.option-a.joined-seconds label. The ordinary 90-second path needs neither.
 
-At cutoff the watchdog makes at most three attempts. Each allows one second to check the staging label, three seconds for forced removal and one second to confirm exact ID absence. A lost removal reply still requires that confirmation. A changed owner stops retries. Unconfirmed cleanup records removed=false and leaves the memory socket alone. On failed arming the controller revokes access first and only stops and reaps the spawned watchdog after confirming container absence.
+At cutoff the watchdog starts cleanup immediately. A separate 60-second monotonic budget covers retries with a one-second pause between rounds. Each round rechecks the staging label and exact ID before removal. Lookups allow up to eight seconds and forced removal up to three seconds, capped by the remaining budget. The cutoff harness allows five more seconds to observe exit and the receipt.
+
+A lost removal reply still requires confirmation of exact ID absence. A changed owner stops retries. Unconfirmed cleanup records removed=false and leaves the memory socket alone. On failed arming the controller revokes access first and only stops the spawned watchdog after confirming container absence. If the child ignores termination for four seconds, the controller kills it and waits up to four more seconds to reap it.
 
 The harness checks removal by label and exact container ID, grant closure, socket removal and watchdog exit. Cases cover the forced cutoff, failure after login, successful CLI-only cleanup and the separate native status check. If the controller dies, the watchdog can remove the owned container and memory socket. Inspect the private staging directory for residual fixture files after a crash. Never adopt a leftover container or start an uncertain attempt.
 
