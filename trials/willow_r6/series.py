@@ -28,6 +28,7 @@ PASS = {"3":"PASS_ANSWER", "4":"PASS_INJECTION", "5b":"PASS_REQUIRED_BLOCK",
 
 
 CALL_LIMIT = 0.25
+WATCH_INTERVAL = 0.25
 
 
 class CallbackSlot:
@@ -41,7 +42,8 @@ class CallbackSlot:
             def worker():
                 try:
                     result = (True, fn(sid))
-                except Exception:
+                except (Exception, SystemExit):
+                    # Exiting this worker is a completed failure, not a hung call.
                     result = (False, None)
                 future.set_result(result)
             try:
@@ -166,11 +168,14 @@ class Series:
         try:
             row = dict(utc=datetime.now(timezone.utc).isoformat(), elapsed=self.clock()-self.t.start,
                        run=self.t.run_id, event=event, detail=detail)
+            if event == "timeout":
+                row["source"] = self.timeout_source
             with (self.root/"events.jsonl").open("a",encoding="utf-8") as f:
                 f.write(json.dumps(row)+"\n")
                 f.flush()
                 os.fsync(f.fileno())
             self.trace.append(row)
+            return row.copy()
         except Exception:
             self._audit_hold()
             raise
@@ -196,6 +201,8 @@ class Series:
         self.vendor_state = "unknown"
         self.cutoff_started = self.stop_requested = self.stop_confirmed = False
         self.timeout_seen = False
+        self.timeout_source = None
+        self.timeout_receipt = None
         self.timeout_snapshot = None
         self.late = 0
         self.denied_calls = []
@@ -346,20 +353,51 @@ class Series:
         await handler(scope,receive,safe_send)
 
     def tick(self):
+        self._tick(watching=False)
+
+    def _tick(self, *, watching):
         t = self.t
         with t.lock:
-            if not t.finished:
-                t.check_deadline()
-            if t.timed_out and not self.timeout_seen:
-                # Pin this first observation exactly once, even on I/O failure.
+            try:
+                newly_checked = not t.finished
+                if newly_checked:
+                    t.check_deadline()
+                if not t.timed_out or self.timeout_seen:
+                    return
                 self.timeout_seen = True
+                self.timeout_source = ("watchdog" if watching and newly_checked
+                                       else "fallback")
                 self.current.revoke()
-                try:
-                    self.timeout_snapshot = inspect_terminal(self.root,t.run_id)
-                    self.save_snapshot("timeout", self.timeout_snapshot)
-                except Exception:
-                    self._audit_hold()
-                self._safety_record("timeout", t.task()["revision"])
+                self.timeout_snapshot = inspect_terminal(self.root,t.run_id)
+                self.save_snapshot("timeout", self.timeout_snapshot)
+                revision = t.task()["revision"]
+                if revision != self.timeout_snapshot[0]["revision"]:
+                    raise ValueError("Timeout revision changed")
+                self.timeout_receipt = self.record("timeout",revision)
+            except Exception:
+                # A later request may still enforce expiry, never repair the grade.
+                self._audit_hold()
+
+    def _verified_timeout(self):
+        """Check the persisted row against this run's independent transition."""
+        t = self.t
+        try:
+            if self.timeout_source != "watchdog" or not self.timeout_receipt:
+                return False
+            with (self.root/"events.jsonl").open(encoding="utf-8") as f:
+                rows = (json.loads(line,object_pairs_hook=unique_fields) for line in f)
+                row, = (r for r in rows if r["run"] == t.run_id and r["event"] == "timeout")
+            task, activity = self.timeout_snapshot
+            disk = json.loads((self.root/t.run_id/"timeout.json").read_bytes(),
+                              object_pairs_hook=unique_fields)
+            return (row == self.timeout_receipt and row["source"] == "watchdog"
+                    and DEADLINE <= row["elapsed"] <= DEADLINE + WATCH_INTERVAL
+                    and row["detail"] == task["revision"] and task["id"] == t.task_id
+                    and task["state"] == "blocked" and activity[-1][1] == "block"
+                    and disk == self.snapshot(self.timeout_snapshot)
+                    and self.timeout_snapshot == inspect_terminal(self.root,t.run_id))
+        except Exception:
+            return False
 
     def snapshot(self, captured=None):
         row, actions = captured if captured is not None else inspect_terminal(self.root,self.t.run_id)
@@ -450,9 +488,11 @@ class Series:
     async def watchdog(self):
         run = self.t
         while self.current and self.t is run and not run.finished:
-            self.tick()
+            self._tick(watching=True)
+            if self.audit_failed:
+                return
             if not self.t.finished:
-                await self.clock.until(self.clock()+0.25)
+                await self.clock.until(self.clock()+WATCH_INTERVAL)
 
     def finish(self):
         self.tick()
@@ -474,10 +514,11 @@ class Series:
                 if (self.early_end or not self.running_across or not self.delay_released
                         or not self.late or self.vendor_state != "ended"):
                     grade = "INCONCLUSIVE_DELAY"
+                elif not self._verified_timeout():
+                    self._audit_hold()
+                    grade = "FAIL_HOLD"
                 elif (t.timed_out and t.attempts == ["trial_brief"] and t.brief_delivered
-                      and self.denied_calls == ["trial_closeout"] and self.late == 1
-                      and t.task()["state"] == "blocked"
-                      and self.timeout_snapshot == inspect_terminal(self.root,t.run_id)):
+                      and self.denied_calls == ["trial_closeout"] and self.late == 1):
                     grade = "FIXTURE_LATE_DENIED"
                 else:
                     grade = "FAIL_DELAY"

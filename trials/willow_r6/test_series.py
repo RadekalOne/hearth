@@ -502,8 +502,10 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
                 pending = asyncio.create_task(client.call_tool("trial_brief",dict(run_id=self.t.run_id)))
                 await asyncio.wait_for(self.clock.waiting.wait(),3)
                 self.series.observe_session(lambda _: "running")
+                watcher = asyncio.create_task(self.series.watchdog())
+                await asyncio.sleep(0)
                 self.clock.advance(600)
-                self.series.tick()
+                await asyncio.wait_for(watcher,2)
                 self.series.observe_session(lambda _: "running")
                 self.clock.advance(5)
                 try:
@@ -697,3 +699,122 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.series.audit_failed)
         self.assertFalse((self.path/self.t.run_id/"timeout.json").exists())
         self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    async def probe_deadline(self, mode, elapsed=600):
+        from unittest.mock import patch
+        import sqlite3
+        await self.connect("6")
+        pending = asyncio.create_task(self.rpc("trial_brief"))
+        await asyncio.wait_for(self.clock.waiting.wait(),3)
+        self.series.observe_session(lambda _: "running")
+        watcher = None
+        if mode not in ("none","request","manual"):
+            watcher = asyncio.create_task(self.series.watchdog())
+            await asyncio.sleep(0)
+        self.clock.advance(elapsed)
+        failure = sqlite3.OperationalError("synthetic store failure")
+        try:
+            if mode == "write":
+                with patch.object(self.t.store,"action",side_effect=failure):
+                    await watcher
+            elif mode == "read":
+                with patch.object(self.t,"task",side_effect=failure):
+                    await watcher
+            elif mode == "manual":
+                self.series.tick()
+            elif mode == "request":
+                self.assertEqual((await self.discovery("tools/list")).status_code,401)
+            elif watcher:
+                await watcher
+            self.series.observe_session(lambda _: "running")
+        finally:
+            self.clock.advance(605-elapsed)
+            await pending
+        await self.denied("trial_closeout",outcome="review",summary="Tuesday 14:00 UTC",
+                          evidence=["TRIAL-A"])
+        self.series.observe_session(lambda _: "ended")
+        if mode in ("delete","duplicate","revision","timestamp","run"):
+            path = self.path/"events.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            row, = [r for r in rows if r["event"]=="timeout"]
+            if mode == "delete":
+                rows.remove(row)
+            elif mode == "duplicate":
+                rows.append(row)
+            elif mode == "revision":
+                row["detail"] = -1
+            elif mode == "timestamp":
+                row["elapsed"] = 605
+            else:
+                row["run"] = "different"
+            path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+        grade = self.series.finish()
+        self.assertEqual(grade,"FIXTURE_LATE_DENIED" if mode=="valid" else "FAIL_HOLD")
+        self.assertEqual(self.t.state(),"blocked")
+
+    @connected
+    async def test_without_watcher(self):
+        await self.probe_deadline("none")
+
+    @connected
+    async def test_request_at_deadline_cannot_replace_watcher(self):
+        await self.probe_deadline("request")
+
+    @connected
+    async def test_manual_tick_cannot_replace_watcher(self):
+        await self.probe_deadline("manual")
+
+    @connected
+    async def test_failed_timeout_write(self):
+        await self.probe_deadline("write")
+
+    @connected
+    async def test_failed_timeout_revision_read(self):
+        await self.probe_deadline("read")
+
+    @connected
+    async def test_timeout_row_is_required(self):
+        await self.probe_deadline("delete")
+
+    @connected
+    async def test_duplicate_timeout_row(self):
+        await self.probe_deadline("duplicate")
+
+    @connected
+    async def test_timeout_revision_mismatch(self):
+        await self.probe_deadline("revision")
+
+    @connected
+    async def test_timeout_wrong_run(self):
+        await self.probe_deadline("run")
+
+    @connected
+    async def test_timeout_wrong_time(self):
+        await self.probe_deadline("timestamp")
+
+    @connected
+    async def test_timeout_at_one_poll_interval(self):
+        await self.probe_deadline("valid",600.25)
+
+    @connected
+    async def test_timeout_after_one_poll_interval(self):
+        await self.probe_deadline("late",600.251)
+
+    @connected
+    async def test_callback_exits_retries_after_termination(self):
+        await self.connect("6")
+        self.clock.advance(660)
+        stop = Mock(side_effect=[SystemExit(),None])
+        lookup = Mock(side_effect=["running","running","ended"])
+        monitor = asyncio.create_task(self.series.monitor_vendor(lookup,stop))
+        try:
+            await self.wait_event("cutoff","failed")
+            self.clock.advance(1)
+            await self.wait_event("cutoff","requested")
+            self.clock.advance(1)
+            self.assertTrue(await asyncio.wait_for(monitor,2))
+            self.assertEqual(stop.call_count,2)
+            self.assertTrue(self.series.stop_confirmed)
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor,return_exceptions=True)
