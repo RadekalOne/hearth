@@ -14,6 +14,10 @@ The login and status processes share the same private tmpfs home. The client che
 
 The joined watchdog starts before container startup. Its 600 seconds cover the 30-second idle limit, 480-second device window, up to 60 seconds for the native session and 30 seconds of margin. The scripted login has a shorter 20-second bound because its local mock responds immediately. The joined RPC wait is 50 seconds because signed-in initialization took about 43 seconds offline. Nothing extends the outside deadline. The cutoff case uses six seconds to exercise actual removal and check the independent receipt. It does not measure a full ten-minute run.
 
+Before arming for 6 or 600 seconds, the watchdog checks the exact staging container for both HEARTH_JOINED_MOCK=1 and the matching hearth.option-a.joined-seconds label. The ordinary 90-second path needs neither.
+
+At cutoff the watchdog makes at most three attempts. Each allows one second to check the staging label, three seconds for forced removal and one second to confirm exact ID absence. A lost removal reply still requires that confirmation. A changed owner stops retries. Unconfirmed cleanup records removed=false and leaves the memory socket alone. On failed arming the controller revokes access first and only stops and reaps the spawned watchdog after confirming container absence.
+
 The harness checks removal by label and exact container ID, grant closure, socket removal and watchdog exit. Cases cover the forced cutoff, failure after login, successful CLI-only cleanup and the separate native status check. If the controller dies, the watchdog can remove the owned container and memory socket. Inspect the private staging directory for residual fixture files after a crash. Never adopt a leftover container or start an uncertain attempt.
 
 ## Reproduction and result

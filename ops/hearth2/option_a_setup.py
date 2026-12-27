@@ -110,7 +110,15 @@ def bounded_enrollment(port, channel):
         if type(created) is not str or not CID.fullmatch(created):
             raise SetupRefused('staging_cid_invalid')
         cid = created
-        watchdog = port.arm(cid)
+        previous = getattr(port, 'watchdog', None)
+        try:
+            watchdog = port.arm(cid)
+        finally:
+            # arm publishes its child before waiting for the ready file.
+            if watchdog is None:
+                spawned = getattr(port, 'watchdog', None)
+                if spawned is not previous:
+                    watchdog = spawned
         port.start(cid)
         yield cid
     finally:
@@ -129,23 +137,39 @@ def _docker(*args, check=True, timeout=8):
                           timeout=timeout, env={'PATH': '/usr/bin:/bin'})
 
 
-def _registered(attempt):
-    return _docker('ps', '-aq', '--no-trunc', '--filter', 'label=' + attempt).stdout.split()
+def _registered(attempt, *, timeout=8):
+    return _docker('ps', '-aq', '--no-trunc', '--filter', 'label=' + attempt,
+                   timeout=timeout).stdout.split()
 
 
-def _remove_owned(cid, attempt):
+def _remove_owned(cid, attempt, *, watchdog=False):
     if not CID.fullmatch(cid) or not ATTEMPT.fullmatch(attempt):
         return False
-    try:
-        matches = _registered(attempt)
-        if not matches:
-            return not _docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + cid).stdout.strip()
-        if matches != [cid]:
-            return False
-        _docker('rm', '-f', cid, check=False, timeout=5)
-        return not _docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + cid).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return False
+    # The independent cutoff has 3 bounded rounds of lookup, removal and proof.
+    lookup_timeout = 1 if watchdog else 8
+    for _ in range(3 if watchdog else 1):
+        try:
+            matches = _registered(attempt, timeout=lookup_timeout)
+            if matches and matches != [cid]:
+                return False
+            if matches:
+                try:
+                    _docker('rm', '-f', cid, check=False, timeout=3 if watchdog else 5)
+                except subprocess.TimeoutExpired:
+                    # A lost reply can still mean removal succeeded.
+                    pass
+            remaining = _docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + cid,
+                                timeout=lookup_timeout).stdout.strip()
+            if not remaining:
+                return True
+            if not matches:
+                return False
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+JOINED_LABEL = 'hearth.option-a.joined-seconds'
 
 
 class DockerEnrollment:
@@ -283,6 +307,13 @@ def _watchdog(cid, attempt, path, device, inode, ready, outcome, seconds):
         raise SetupRefused('watchdog_identity_unconfirmed')
     if seconds not in ('90', '600', '6'):
         raise SetupRefused('unknown_fixture_cutoff')
+    if seconds != '90':
+        # Read only the fixture marker and its pinned cutoff from this exact CID.
+        template = ('{{range .Config.Env}}{{if eq . "HEARTH_JOINED_MOCK=1"}}'
+                    'joined:{{index $.Config.Labels "' + JOINED_LABEL + '"}}{{end}}{{end}}')
+        marker = _docker('inspect', '--format', template, cid).stdout
+        if marker != 'joined:' + seconds + '\n':
+            raise SetupRefused('unknown_fixture_cutoff')
     deadline = time.monotonic() + int(seconds)
     ready_path = Path(ready)
     staging = ready_path.with_suffix('.arming')
@@ -292,7 +323,7 @@ def _watchdog(cid, attempt, path, device, inode, ready, outcome, seconds):
         os.fsync(stream.fileno())
     staging.rename(ready_path)
     time.sleep(max(0, deadline - time.monotonic()))
-    removed = _remove_owned(cid, attempt)
+    removed = _remove_owned(cid, attempt, watchdog=True)
     if removed:
         try:
             info = Path(path).lstat()

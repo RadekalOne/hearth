@@ -10,7 +10,7 @@ import time
 from option_a_live_sign_in import (CLIENT_ID, IDLE_SECONDS, MAX_POLLS, WINDOW_SECONDS,
                                    SignInReceipt, WorkspaceBinding, private_sign_in_socket)
 from option_a_sign_in import USERCODE, POLL, EXCHANGE, SignInRoute
-from option_a_setup import (AccountBinding, DockerEnrollment, SetupRefused, _docker,
+from option_a_setup import (JOINED_LABEL, AccountBinding, DockerEnrollment, SetupRefused, _docker,
                             _registered, account_status, bounded_enrollment, fixture_upstream)
 from option_a_sign_in_acceptance import WORKSPACE, _fake_token
 
@@ -75,7 +75,8 @@ class JoinedEnrollment(DockerEnrollment):
 
     def _fixture_args(self):
         require_fixture(os.environ)
-        args = ['--add-host=auth.openai.com:127.0.0.1','--env=HEARTH_JOINED_MOCK=1']
+        args = ['--add-host=auth.openai.com:127.0.0.1','--env=HEARTH_JOINED_MOCK=1',
+                f'--label={JOINED_LABEL}={self.watchdog_seconds}']
         root = self.state_dir
         if not (root / 'sign-in.sock').is_socket():
             raise SetupRefused('sign_in_socket_missing')
