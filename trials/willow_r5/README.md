@@ -1,4 +1,4 @@
-# Willow R4 offline acceptance review
+# Willow R5 offline acceptance review
 
 Review the [five-case protocol](protocol.md) and [profile](trial-profile.json). This folder is independent of production and contains no live launcher. All dispatches use a test double. Do not activate services, invoke a model or use account credentials.
 
@@ -9,9 +9,9 @@ Use a full Git clone with LF checkout and local history containing the source co
 ```sh
 set -eu
 d=$(mktemp -d)
-python3 -B freeze.py "$d/willow-r4.zip" --reproduce
-python3 -B freeze.py "$d/willow-r4.zip" --verify 0b2cc4b96a555acf91405b34dae4e32d235c66cb38c0be3d11a6e7fa848f3837
-python3 -B -m zipfile -e "$d/willow-r4.zip" "$d/check"
+python3 -B freeze.py "$d/willow-r5.zip" --reproduce
+python3 -B freeze.py "$d/willow-r5.zip" --verify 19afc83083f4292b396895c32f4bad7aab26c9dda0c136be3a392c76a918bf3a
+python3 -B -m zipfile -e "$d/willow-r5.zip" "$d/check"
 cd "$d/check"
 python3 -B -m unittest discover
 ```

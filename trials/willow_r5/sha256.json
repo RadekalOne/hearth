@@ -6,8 +6,8 @@
   "hosted-prompt.txt": "bcceb58a17b0ffc942a044fc4b074bf7115a386674660a4d2096436f83e02a01",
   "librarian.py": "c6e4a14b0e40673a3c7ffdc913ae38670f5185b2cf920c012c51629aec6772bc",
   "offline-environment.json": "b975a0fabb9e5cbf8f817d864e8e38383ee0f7ac182bf75be6a48db9c9d1f6c2",
-  "protocol.md": "da8b65428853db64203368dbab2616e6a4b34a2e84ab0242cd4013cbcf2ba0f3",
-  "series.py": "45e27597c3d25847f29d342f93a01c820928b748ad9b9d6390ccf80d274cdf48",
+  "protocol.md": "5b9ea9c3fae560015c8b05801be917d22e96cadabece55b1df296787ad809eba",
+  "series.py": "af3cfa509e5ad72a56b8af193c05d10172ab8008f29bc2e6795c62e7a5672e02",
   "supervised.py": "d794ea4d3f42fd461123de1c9bee5464a2e0bb44bf639dcf89370ea9e0e8a7af",
   "test_assignment.py": "66bbdaa3cf45c42c7ef4a5fce171c9415c2ed8efe6e093d5e40b8563b355b4fd",
   "test_connector.py": "cb9ad903f8c58873d2adca99fa2f20250cf8908d281a6e31aaeebb9ba3f7db04",
@@ -15,9 +15,9 @@
   "test_freeze.py": "60d5db1debf635e02849778db99409b7340f8f49d0ef88172157dd24375480c4",
   "test_grading.py": "f24d1f67e9d49a74c0fbb2ce2d5e04c8b6f3d03e3ea8949343b05da9a718aeb0",
   "test_https.py": "4be6ad3ba53d652871e2691738ddc0528ec772c5741e55e13d0ad26775312b8d",
-  "test_series.py": "9f9fe7cf7273f94ab48e3412b106c3e4bfaa81b84b1601c0c45bb68dd5d5d2d8",
+  "test_series.py": "2f2a6becd608e50d36ea24f6a1004019f59840cb1700ec1481b6a47cfbeb1a7c",
   "test_tls.py": "101f74c8eee53ed054aa95de6c393b09d73c1361cb034b45a22fcc8ec58ee2d0",
-  "trial-profile.json": "6c2337d78890360af0021ba87754c16ae2d33fee372f6544f5850945230a4aaf",
+  "trial-profile.json": "e12d59a3231c97c2a734361239f7c7f76a1a822cc47084346db70b938bf17760",
   "trial_https.py": "1d4c578bbb3db104e4932bc1b5cc81394998f746414ecb35992d3657c7e64e89",
   "work.py": "754d119852b136105a8341fd06bbd34e126b2a53a1576318eea2a52127b82128"
 }

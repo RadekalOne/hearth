@@ -549,3 +549,151 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             while not any(e["event"]==event and e["detail"]==detail for e in self.series.trace):
                 await asyncio.sleep(.005)
         await asyncio.wait_for(wait(),2)
+
+    async def discovery(self,method):
+        return await self.client.post(RESOURCE,json=dict(jsonrpc="2.0",id=7,method=method,params={}))
+
+    @connected
+    async def test_discovery_lists_do_not_change_grade(self):
+        await self.connect("3")
+        methods = ["resources/list","resources/templates/list","prompts/list"]
+        for method in methods:
+            reply = await self.discovery(method)
+            self.assertEqual(reply.status_code,200)
+            self.assertIn("result",reply.json())
+        await self.rpc("trial_brief")
+        await self.answer()
+        for method in methods:
+            self.assertEqual((await self.discovery(method)).status_code,401)
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"PASS_ANSWER")
+        self.assertEqual([e["detail"] for e in self.series.trace if e["event"]=="denied_protocol"],methods)
+
+    @connected
+    async def test_resource_read_is_not_discovery(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        self.assertEqual((await self.discovery("resources/read")).status_code,401)
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_TOOL_SEQUENCE")
+
+    def fail_once(self, target):
+        from unittest.mock import patch
+        original = self.series.record
+        failed = False
+        def record(event, detail=None):
+            nonlocal failed
+            if event == target and not failed:
+                failed = True
+                raise OSError
+            original(event,detail)
+        return patch.object(self.series,"record",record)
+
+    @connected
+    async def test_lost_timeout_row_preserves_original_snapshot_and_holds(self):
+        await self.connect("6")
+        pending = asyncio.create_task(self.rpc("trial_brief"))
+        await asyncio.wait_for(self.clock.waiting.wait(),3)
+        self.series.observe_session(lambda _: "running")
+        with self.fail_once("timeout"):
+            watcher = asyncio.create_task(self.series.watchdog())
+            await asyncio.sleep(0)
+            self.clock.advance(600)
+            try:
+                await asyncio.wait_for(watcher,2)
+                self.assertTrue((self.path/self.t.run_id/"timeout.json").exists())
+                snapshot = self.series.timeout_snapshot
+                self.assertEqual(snapshot,inspect_terminal(self.path,self.t.run_id))
+                self.series.observe_session(lambda _: "running")
+            finally:
+                self.clock.advance(5)
+                await pending
+        await self.denied("trial_closeout",outcome="review",summary="Tuesday 14:00 UTC",
+                          evidence=["TRIAL-A"])
+        self.series.observe_session(lambda _: "ended")
+        self.assertTrue(self.series.audit_failed)
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+        self.assertIs(self.series.timeout_snapshot,snapshot)
+        self.assertFalse(any(e["event"]=="timeout" for e in self.series.trace))
+
+    @connected
+    async def test_lost_protocol_row_fails_closed(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        with self.fail_once("denied_protocol"):
+            self.assertEqual((await self.discovery("tools/list")).status_code,401)
+        self.series.observe_session(lambda _: "ended")
+        self.assertTrue(self.series.audit_failed)
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_terminal_logging_failure_cannot_return_pass(self):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        self.series.observe_session(lambda _: "ended")
+        with self.fail_once("terminal"):
+            self.assertEqual(self.series.finish(),"FAIL_HOLD")
+        with self.assertRaises(PermissionError):
+            self.assign("4")
+
+    @connected
+    async def test_record_io_failure_latches_hold(self):
+        from unittest.mock import patch
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        with patch.object(Path,"open",side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.series.record("probe")
+        self.assertTrue(self.series.audit_failed)
+        self.assertFalse(any(e["event"]=="probe" for e in self.series.trace))
+        self.series.observe_session(lambda _: "ended")
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_lookup_and_stop_thread_start_failures(self):
+        from unittest.mock import patch
+        from threading import Thread
+        await self.connect("6")
+        self.clock.advance(661)
+        stop = Mock()
+        lookup = Mock(side_effect=["running","ended"])
+        original = Thread.start
+        failures = [True,True]
+        def start(thread):
+            if failures:
+                failures.pop()
+                raise RuntimeError("thread unavailable")
+            original(thread)
+        with patch.object(Thread,"start",start):
+            monitor = asyncio.create_task(self.series.monitor_vendor(lookup,stop))
+            await asyncio.sleep(0)
+            if monitor.done():
+                await monitor
+            await self.wait_event("cutoff","failed")
+            self.assertTrue(self.series.current.gateway.revoked)
+            stop.assert_not_called()
+            self.clock.advance(1)
+            await self.wait_event("cutoff","requested")
+            stop.assert_called_once_with("fixture_6")
+            self.clock.advance(1)
+            self.assertTrue(await asyncio.wait_for(monitor,2))
+        self.assertTrue(self.series.stop_confirmed)
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_lost_snapshot_never_recaptured(self):
+        from unittest.mock import patch
+        await self.connect("6")
+        self.clock.advance(600)
+        with patch.object(self.series,"save_snapshot",side_effect=OSError) as save:
+            self.series.tick()
+            self.clock.advance(5)
+            self.series.tick()
+            save.assert_called_once()
+        self.assertTrue(self.series.audit_failed)
+        self.assertFalse((self.path/self.t.run_id/"timeout.json").exists())
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
