@@ -215,3 +215,136 @@ test('synthetic server refuses to start without network isolation', t => {
   assert.match(p.stderr,/disabled/);
   assert.equal(p.stdout,'');
 });
+
+test('SDK buffer acceptance does not establish delivery', async t => {
+  const {StdioServerTransport} = require('@modelcontextprotocol/sdk/server/stdio.js');
+  const {inbox} = context(t);
+  const stream = {write: () => true}; // accepts bytes and discards them
+  const sdk = new StdioServerTransport(null,stream);
+  consume(inbox,sync([review()]),assert.fail);
+  await deliver(inbox,m => sdk.send(m));
+  assert.equal(inbox.state('$one'),'written');
+  assert.equal(await deliver(inbox,assert.fail),0);
+});
+
+for (const kind of ['timeout','close','error']) {
+  test('SDK backpressure holds the reservation on '+kind, async t => {
+    const {StdioServerTransport} = require('@modelcontextprotocol/sdk/server/stdio.js');
+    const {EventEmitter} = require('node:events');
+    const output = new EventEmitter();
+    output.on('error',()=>{});
+    output.write = () => {
+      if (kind !== 'timeout') setImmediate(()=>output.emit(kind,Error('broken')));
+      return false;
+    };
+    const sdk = new StdioServerTransport(null,output);
+    const {inbox} = context(t);
+    consume(inbox,sync([review(),review('$two')]),assert.fail);
+    const rescue = setInterval(()=>output.emit('drain'),250);
+    try {
+      await assert.rejects(deliver(inbox,m=>sdk.send(m),{output,timeoutMs:60}),
+        kind === 'timeout' ? /timeout/ : /closed/);
+      output.emit('drain');
+      assert.equal(inbox.state('$one'),'uncertain');
+      assert.equal(inbox.state('$two'),'pending');
+      assert.equal(output.listenerCount('close'),0);
+      assert.equal(inbox.audit()[0].reason,'send_uncertain');
+    } finally { clearInterval(rescue); }
+  });
+}
+
+test('rejections persist as fixed reasons without rejected payloads', async t => {
+  const {inbox,open} = context(t);
+  const bad = [
+    e=>e.sender='@foreign:hearth.test',
+    e=>delete e.content['m.mentions'],
+    e=>e.content.msgtype='m.notice',
+    e=>e.event_id='bad\nid',
+    e=>e.room_id='!other:hearth.test',
+    e=>e.content['m.relates_to']={rel_type:'unexpected'},
+    e=>e.content['m.relates_to']={rel_type:'m.thread',event_id:'bad'},
+    e=>e.content['m.relates_to']={'m.in_reply_to':{event_id:'bad'}}
+  ];
+  const events = bad.map((change,i)=>{
+    const e = review('$bad'+i);
+    e.content.body += ' @claude';
+    change(e);
+    return e;
+  });
+  consume(inbox,sync(events),assert.fail);
+  assert.equal(await deliver(inbox,assert.fail),0);
+  inbox.close();
+  const rows = open().audit();
+  assert.deepEqual(rows.map(r=>r.reason),['sender','mention','msgtype','event_id','room_id',
+    'relation','thread','reply']);
+  assert.equal(rows[3].id,null);
+  assert.doesNotMatch(JSON.stringify(rows),/private-body|foreign|unexpected|\\nid/);
+});
+
+test('persistent trial gap holds only that room and replays do not repeat other handlers', t => {
+  const {inbox,open} = context(t);
+  const batch = sync([review()]); const join = batch.rooms.join;
+  join[ROOM].timeline.limited = true;
+  batch.rooms.join = {
+    '!first:hearth.test':{timeline:{events:[review('$early')]}},
+    ...join,
+    '!last:hearth.test':{timeline:{events:[review('$late')]}}
+  };
+  const calls = [];
+  for (const db of [inbox,open()]) {
+    assert.throws(()=>consume(db,batch,e=>calls.push(e.event_id)),/incomplete/);
+  }
+  assert.deepEqual(calls,['$early','$late']);
+  assert.equal(inbox.state('$one'),undefined);
+  assert.ok(inbox.audit().some(r=>r.reason==='timeline_gap'));
+});
+
+test('reserve failure after another room cannot repeat its handler', t => {
+  const {inbox,open} = context(t);
+  const batch = sync([review('$early')],'!first:hearth.test');
+  Object.assign(batch.rooms.join,sync([review()]).rooms.join);
+  const calls = [];
+  const reserve = inbox.reserve.bind(inbox);
+  inbox.reserve = (id,...args) => {
+    if (id==='$one') throw Error('reserve failed');
+    return reserve(id,...args);
+  };
+  assert.throws(()=>consume(inbox,batch,e=>calls.push(e.event_id)),/reserve failed/);
+  consume(open(),batch,e=>calls.push(e.event_id));
+  assert.deepEqual(calls,['$early']);
+  assert.equal(inbox.state('$one'),'pending');
+});
+
+test('legacy failure is visible after restart and never sent again',t=>{
+  const {inbox,open} = context(t);
+  const e = review();
+  e.content.body = '[STATUS] ordinary';
+  assert.throws(()=>consume(inbox,sync([e]),()=>{throw Error('private-error');}),/legacy/);
+  const peer = open();
+  consume(peer,sync([e]),assert.fail);
+  assert.equal(peer.audit()[0].reason,'legacy_failed');
+  assert.doesNotMatch(JSON.stringify(peer.audit()),/private-error/);
+});
+
+test('non-fixture initialization leaves queued reviews pending', {timeout:10000}, async t => {
+  const {inbox,dir} = context(t);
+  consume(inbox,sync([review()]),assert.fail);
+  const transport = new StdioClientTransport({
+    command:process.execPath, args:[...restricted,'--allow-fs-write='+dir,server,'--offline-fixture',dir],
+    env,stderr:'pipe'
+  });
+  const client = new Client({name:'other',version:'1.0.0'});
+  const closed = Promise.withResolvers();
+  client.onclose = () => closed.resolve();
+  const timer = setTimeout(()=>closed.reject(Error('fixture did not disconnect')),5000);
+  try {
+    await client.connect(transport);
+    assert.equal(client.getServerVersion().name,'hearth-agent-tasks-fixture');
+    await closed.promise;
+    assert.equal(inbox.state('$one'),'pending');
+    inbox.attach();
+  } finally {
+    clearTimeout(timer);
+    await client.close();
+  }
+});

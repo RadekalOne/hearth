@@ -1,6 +1,6 @@
-# Hearth Agent Tasks Channel · disabled offline prototype
+# Hearth Agent Tasks Channel Â· disabled offline prototype
 
-This directory is a standalone rehearsal. No Claude configuration, plugin, scheduled task, Matrix connection, grant, live launcher or registration is included. Ordinary server startup exits before opening a database or advertising capabilities. Only the disposable offline test client is supported. The client name check is a fixture guard, not authentication.
+This directory is a standalone rehearsal. No Claude configuration, plugin, scheduled task, Matrix connection, grant, live launcher or registration is included. Ordinary server startup exits before opening a database or advertising capabilities. Only the disposable offline test client is supported. Permission flags, the hearth-test- directory prefix and the fixture client name guard against accidental startup. They provide no authentication. A different client name closes the session before the queue drains.
 
 ## Run locally
 
@@ -16,8 +16,10 @@ The Node test harness needs subprocesses for the stdio client/server and crash t
 ## Boundaries
 
 - The producer takes a synthetic joined-room Matrix sync batch. It accepts m.text messages in !agent-tasks:hearth.test from @rad:hearth.test or @codex:hearth.test with @claude:hearth.test in m.mentions.user_ids and a leading [REVIEW] tag. Plain-text mentions, edits, redacted messages and quoted-only requests do not enter the channel. Only IDs and fixed strings are emitted, never room text or HTML.
-- The fake legacy callback represents the existing notifier decision. Enqueue and legacy reservation share a unique event key for the trial room. A replay cannot change routes. Unrelated rooms stay outside the trial. A limited timeline or failed reservation stops processing. The prototype has no live sync cursor.
-- The SQLite queue keeps pending events through disconnect. An exclusive lock permits one attached server per queue. Each delivery is reserved as uncertain before writing to the pipe. Written means local transport write only. A crash or broken pipe leaves a potentially undelivered event for manual investigation. No automatic resend or headless fallback. This is at most one attempt, never proof that Claude read or completed anything.
+- The legacy callback is a synchronous test spy. All rooms reserve valid event IDs in the same SQLite table before either route runs. A replay cannot change routes. A limited trial timeline skips that room and reports an incomplete batch after processing other rooms. Storage errors propagate. There is no live sync cursor or gap recovery.
+- Inspect Inbox.audit() in the fixture for fixed reasons and validated event IDs. Invalid IDs are null. Rejected reviews never fall back to the notifier. A thrown error or false return leaves the legacy reservation held with legacy_failed. A reservation without an outcome needs inspection after a crash. The audit records attempts, so repeated rejects or gaps can appear more than once.
+- The SQLite queue keeps pending events through disconnect. An exclusive lock permits one attached server per queue. Each attempt is reserved as uncertain before writing. A stream error, close or two-second send timeout during backpressure holds the row for inspection and ends the fixture session. The timeout bounds the wait for the SDK and cannot retract bytes. No automatic resend or headless fallback.
+- **written means handed to the stream.** The SDK can resolve when Node accepts bytes into a buffer, even if they never reach the pipe. This state proves neither delivery nor reading or completion. The suite demonstrates this with a stream that discards every byte.
 - The SDK test negotiates MCP 2025-11-25 and emits notifications/claude/channel over stdio after initialization. No tools or permission relay are advertised. Review events convey no approval. Real channel injection could consume model allowance.
 
 ## Before any live test

@@ -22,14 +22,27 @@ async function run() {
   });
   let closed = false, timer;
   server.onclose = () => { closed = true; clearTimeout(timer); inbox.close(); };
+  // Give an in-flight send a chance to journal its failure before closing SQLite.
+  function pipeFailed() {
+    setImmediate(closeBrokenPipe);
+  }
+  function closeBrokenPipe() {
+    if (!closed) {
+      console.error('Channel output closed, inspect queue');
+      void server.close();
+    }
+  }
+  process.stdout.on('error',pipeFailed);
+  process.stdout.once('close',pipeFailed);
   async function drain() {
     if (closed) return;
     try {
-      await deliver(inbox, msg => server.notification(msg));
+      await deliver(inbox, msg => server.notification(msg), {output:process.stdout});
       if (!closed) timer = setTimeout(drain,50);
     } catch {
       if (!closed) {
         console.error('Channel delivery held for inspection');
+        process.stdout.destroy();
         await server.close();
       }
     }
