@@ -150,6 +150,12 @@ def _remove_owned(cid, attempt):
 
 class DockerEnrollment:
     """Trial-root staging port. A unique proof label is never the real run label."""
+    watchdog_seconds = 90
+    status_timeout = 6
+
+    def _fixture_args(self):
+        return []
+
     def __init__(self, *, binary, config, bridge, state_dir):
         if os.name != 'posix' or os.geteuid() != 0 or os.uname().nodename.split('.')[0] != 'srv2065995':
             raise SetupRefused('trial_root_required')
@@ -187,6 +193,7 @@ class DockerEnrollment:
                 '--security-opt=no-new-privileges', '--user=1000:1000', '--pids-limit=32',
                 '--memory=128m', '--restart=no', '--label', self.attempt,
                 '--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m']
+        args.extend(self._fixture_args())
         for source, target in mounts:
             args += ['--mount', f'type=bind,src={source},dst={target},readonly']
         try:
@@ -209,7 +216,8 @@ class DockerEnrollment:
         info = self.socket.lstat()
         watchdog = subprocess.Popen(
             [sys.executable, '-I', str(Path(__file__).resolve()), '--watchdog', cid, self.attempt,
-             str(self.socket), str(info.st_dev), str(info.st_ino), str(ready), str(outcome)],
+             str(self.socket), str(info.st_dev), str(info.st_ino), str(ready), str(outcome),
+             str(self.watchdog_seconds)],
             start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -227,7 +235,7 @@ class DockerEnrollment:
         _docker('start', cid)
 
     def read_native_account(self, method, params):
-        """Read a credential-free staged client; a live binding is separate work."""
+        """Read only account status. The default client starts signed out."""
         if (method != 'account/read' or type(params) is not dict
                 or set(params) != {'refreshToken'} or params['refreshToken'] is not False):
             raise SetupRefused('account_status_method_refused')
@@ -235,16 +243,10 @@ class DockerEnrollment:
                 or _registered(self.attempt) != [self.cid]):
             raise SetupRefused('status_workload_unverified')
         from relay_native import NativeSession
-        entry = """import os, shutil, tempfile
-home = tempfile.mkdtemp(prefix='status-', dir='/tmp')
-shutil.copyfile('/scratch/codex-home/config.toml', home+'/config.toml')
-os.execve('/opt/codex', ['/opt/codex','-c','forced_login_method="chatgpt"',
-          'app-server','--listen','stdio://'], {'PATH':'/usr/bin:/bin',
-          'HOME':home,'CODEX_HOME':home,'TMPDIR':home})
-"""
+        entry = self._status_entry()
         command = [*DOCKER, 'exec', '-i', self.cid, 'python', '-B', '-c', entry]
         with tempfile.TemporaryDirectory(prefix='account-status-', dir=self.state_dir) as root:
-            session = NativeSession(command, root, timeout=6,
+            session = NativeSession(command, root, timeout=self.status_timeout,
                                     check_active=lambda: self.watchdog.poll() is None)
             try:
                 session.call('initialize', {'clientInfo': {'name': 'hearth-option-a-status', 'version': '1'}})
@@ -253,6 +255,15 @@ os.execve('/opt/codex', ['/opt/codex','-c','forced_login_method="chatgpt"',
             finally:
                 if not session.close():
                     raise SetupRefused('status_process_cleanup_unconfirmed')
+
+    def _status_entry(self):
+        return """import os, shutil, tempfile
+home = tempfile.mkdtemp(prefix='status-', dir='/tmp')
+shutil.copyfile('/scratch/codex-home/config.toml', home+'/config.toml')
+os.execve('/opt/codex', ['/opt/codex','-c','forced_login_method="chatgpt"',
+          'app-server','--listen','stdio://'], {'PATH':'/usr/bin:/bin',
+          'HOME':home,'CODEX_HOME':home,'TMPDIR':home})
+"""
 
     def remove(self, cid):
         return cid == self.cid and _remove_owned(cid, self.attempt)
@@ -265,12 +276,14 @@ os.execve('/opt/codex', ['/opt/codex','-c','forced_login_method="chatgpt"',
         watchdog.wait(timeout=4)
 
 
-def _watchdog(cid, attempt, path, device, inode, ready, outcome):
+def _watchdog(cid, attempt, path, device, inode, ready, outcome, seconds):
     if (os.geteuid() != 0 or os.uname().nodename.split('.')[0] != 'srv2065995'
             or not CID.fullmatch(cid) or not ATTEMPT.fullmatch(attempt)
             or _registered(attempt) != [cid]):
         raise SetupRefused('watchdog_identity_unconfirmed')
-    deadline = time.monotonic() + 90
+    if seconds not in ('90', '600', '6'):
+        raise SetupRefused('unknown_fixture_cutoff')
+    deadline = time.monotonic() + int(seconds)
     ready_path = Path(ready)
     staging = ready_path.with_suffix('.arming')
     with staging.open('x', encoding='utf-8') as stream:
@@ -294,6 +307,6 @@ def _watchdog(cid, attempt, path, device, inode, ready, outcome):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 9 or sys.argv[1] != '--watchdog':
+    if len(sys.argv) != 10 or sys.argv[1] != '--watchdog':
         raise SystemExit('internal staging watchdog only')
     _watchdog(*sys.argv[2:])
