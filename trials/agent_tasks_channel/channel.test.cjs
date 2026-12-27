@@ -454,3 +454,100 @@ test('invalid stored metadata is held and audited, unrelated traffic is quiet', 
   }
   assert.deepEqual(inbox.audit().map(r=>r.reason),['invalid_queue_entry','invalid_queue_entry']);
 });
+
+function mixedBatch() {
+  const batch = sync([review('$bad')],'!other:hearth.test');
+  Object.assign(batch.rooms.join,sync([review('$later')]).rooms.join);
+  return batch;
+}
+
+test('batch failure still queues a later review before reporting failure',async t=>{
+  const {inbox} = context(t);
+  await assert.rejects(consume(inbox,mixedBatch(),()=>false),/legacy/);
+  assert.equal(inbox.state('$later'),'pending');
+});
+
+test('batch retries stop after three total attempts across reopens and duplicate IDs',async t=>{
+  const {inbox,open} = context(t);
+  const batch = sync([review(),review()],'!other:hearth.test');
+  let count = 0;
+  const fail = () => { count++; return false; };
+  for (let i=0;i<5;i++) {
+    try { await consume(open(),batch,fail); }
+    catch (err) { assert.match(err.message,/legacy/); }
+  }
+  assert.equal(count,3);
+  assert.equal(inbox.audit().at(-1).reason,'legacy_exhausted');
+  await consume(inbox,batch,assert.fail);
+});
+
+test('batch timeout aborts and holds an unresolved handler without retry',async t=>{
+  const {inbox,open} = context(t);
+  const late = Promise.withResolvers();
+  let signal;
+  const fallback = setTimeout(()=>late.resolve(true),3500);
+  try {
+    await assert.rejects(consume(inbox,mixedBatch(),(e,s)=>{signal=s;return late.promise;}),/legacy/);
+    assert.equal(signal.aborted,true);
+    assert.equal(inbox.state('$later'),'pending');
+    late.reject(Error('late'));
+    await consume(open(),mixedBatch(),assert.fail);
+    assert.deepEqual(inbox.audit().map(r=>r.reason),['legacy_timeout']);
+  } finally { clearTimeout(fallback); }
+});
+
+test('batch overlap refuses cursor success on the same or another handle',async t=>{
+  const {inbox,open} = context(t);
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const first = consume(inbox,mixedBatch(),()=>{entered.resolve(); return gate.promise;});
+  await entered.promise;
+  try {
+    for (const peer of [inbox,open()]) {
+      await assert.rejects(consume(peer,mixedBatch(),assert.fail),/batch busy/);
+    }
+  } finally {
+    gate.resolve(false);
+    await assert.rejects(first,/legacy/);
+  }
+  let retried = false;
+  await consume(open(),mixedBatch(),()=>{retried=true;});
+  assert.equal(retried,true);
+});
+
+test('batch audits unmentioned review after stripping the reply quotation',async t=>{
+  const {inbox} = context(t);
+  const e = review();
+  delete e.content['m.mentions'];
+  e.content['m.relates_to']={'m.in_reply_to':{event_id:'$parent'}};
+  e.content.body = '> quoted text\r\n\r\n[REVIEW] private-body';
+  await consume(inbox,sync([e]),assert.fail);
+  assert.deepEqual(inbox.audit().map(r=>r.reason),['mention']);
+  assert.equal(inbox.state('$one'),undefined);
+});
+
+test('batch database write lock leaves a visible diagnostic and pending review', {timeout:40000}, async t=>{
+  const {inbox,dir} = context(t);
+  await consume(inbox,sync([review()]),assert.fail);
+  const {spawn} = require('node:child_process');
+  const {once} = require('node:events');
+  const child = spawn(process.execPath,[...restricted,'--allow-fs-write='+dir,server,'--offline-fixture',dir],{env});
+  const exited = once(child,'exit');
+  child.stdin.on('error',()=>{});
+  try {
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{
+      protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'fixture',version:'1'}}})+'\n');
+    await once(child.stdout,'data',{signal:AbortSignal.timeout(25000)});
+    inbox.db.exec('BEGIN IMMEDIATE');
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
+    await once(child,'exit',{signal:AbortSignal.timeout(5000)});
+    assert.equal(inbox.state('$one'),'pending');
+    const flag = path.join(dir,'database-locked.flag');
+    assert.equal(fs.existsSync(flag),true);
+    assert.equal(fs.readFileSync(flag,'utf8').trim(),'database_locked');
+  } finally {
+    if (inbox.db.isTransaction) inbox.db.exec('ROLLBACK');
+    if (child.exitCode===null && !child.signalCode) child.kill('SIGKILL');
+    await exited;
+  }
+});

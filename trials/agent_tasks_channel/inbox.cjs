@@ -20,26 +20,29 @@ function classify(room, ev) {
   const legacy = addressed || /@claude\b/i.test(c.body) ? 'legacy' : 'ignore';
   if (room !== ROOM) return legacy === 'legacy' && !legacyID(ev.event_id)
     ? {reject:'event_id'} : legacy;
-  if (legacy === 'ignore' && !/^\s*\[REVIEW\](?=\s|$)/.test(c.body)) return 'ignore';
+  const rel = c['m.relates_to'];
+  const parent = rel?.['m.in_reply_to']?.event_id;
+  // Only the first non-quoted line selects a review. Never parse HTML or commands.
+  const body = parent ? c.body.replace(/^(?:> [^\n]*\r?\n)+\r?\n/,'') : c.body;
+  const review = /^\s*\[REVIEW\](?=\s|$)/.test(body);
+  if (legacy === 'ignore' && !review) return 'ignore';
   if (!eventID(ev.event_id)) return {reject:'event_id'};
   if (ev.room_id !== undefined && ev.room_id !== room) return {reject:'room_id'};
   if (ev.unsigned?.redacted_because || c['m.new_content']) return {reject:'edited_or_redacted'};
-  const rel = c['m.relates_to'];
   if (rel != null && (typeof rel !== 'object' || Array.isArray(rel) ||
       (rel.rel_type !== undefined && rel.rel_type !== 'm.thread'))) return {reject:'relation'};
   const root = rel?.rel_type === 'm.thread' ? rel.event_id : undefined;
-  const parent = rel?.['m.in_reply_to']?.event_id;
   if (rel?.rel_type === 'm.thread' && !eventID(root)) return {reject:'thread'};
   if (rel?.['m.in_reply_to'] !== undefined && !eventID(parent)) return {reject:'reply'};
-  // Only the first non-quoted line selects a review. Never parse HTML or commands.
-  const body = parent ? c.body.replace(/^(?:> [^\n]*\r?\n)+\r?\n/,'') : c.body;
-  if (!/^\s*\[REVIEW\](?=\s|$)/.test(body)) return legacy;
+  if (!review) return legacy;
   if (!addressed) return {reject:'mention'};
   if (!senders.has(ev.sender)) return {reject:'sender'};
   if (c.msgtype !== 'm.text') return {reject:'msgtype'};
   return { room_id:ROOM, event_id:ev.event_id, sender:ev.sender,
     ...(root ? {thread_root:root} : {}), ...(parent ? {reply_to:parent} : {}) };
 }
+
+const MAX_ATTEMPTS = 3;
 
 class Inbox {
   constructor(dir) {
@@ -69,17 +72,23 @@ class Inbox {
       .run(id,JSON.stringify(meta),state).changes === 1;
   }
   claimLegacy(id,room) {
-    if (this.reserve(id,{},'legacy')) return true;
-    if (room === ROOM) return false;
-    // Only a reported failure in this same non-trial room permits another attempt.
-    return this.db.prepare("UPDATE events SET meta='{}' WHERE id=? AND state='legacy' AND meta=?")
-      .run(id,JSON.stringify({retryRoom:room})).changes === 1;
+    if (this.reserve(id,{},'legacy')) return 1;
+    if (room === ROOM) return 0;
+    // Consume retry eligibility before invoking the handler. Old rows with
+    // unknown attempt counts stay held rather than resetting their budget.
+    for (let attempt=2; attempt<=MAX_ATTEMPTS; attempt++) {
+      const claimed = this.db.prepare("UPDATE events SET meta='{}' WHERE id=? AND state='legacy' AND meta=?")
+        .run(id,JSON.stringify({retryRoom:room,attempt})).changes;
+      if (claimed) return attempt;
+    }
+    return 0;
   }
-  legacyFailed(id,room) {
+  legacyFailed(id,room,attempt) {
+    if (attempt >= MAX_ATTEMPTS) return this.note('legacy_exhausted',id);
     this.note('legacy_failed',id);
     if (room !== ROOM) {
       this.db.prepare("UPDATE events SET meta=? WHERE id=? AND state='legacy'")
-        .run(JSON.stringify({retryRoom:room}),id);
+        .run(JSON.stringify({retryRoom:room,attempt:attempt+1}),id);
     }
   }
   state(id) {
@@ -103,7 +112,35 @@ class Inbox {
 // Rehearse the routing decision BEFORE the existing notifier's --exec branch.
 // legacy is an injected test spy, never a subprocess. Storage failures propagate.
 async function consume(inbox, sync, legacy) {
-  let gap = false;
+  // Serialize across handles and processes without locking the delivery queue.
+  const lock = new DatabaseSync(path.join(inbox.dir,'producer.sqlite'));
+  try {
+    try { lock.exec('BEGIN IMMEDIATE'); }
+    catch (err) {
+      if ([5,6].includes(err.errcode)) throw Error('batch busy');
+      throw err;
+    }
+    await consumeBatch(inbox,sync,legacy);
+  } finally { lock.close(); }
+}
+
+async function runLegacy(legacy,event) {
+  const controller = new AbortController();
+  const deadline = Promise.withResolvers();
+  const timer = setTimeout(() => {
+    deadline.resolve('legacy_timeout');
+    controller.abort();
+  },2000);
+  try {
+    const result = Promise.resolve().then(() => legacy(event,controller.signal))
+      .then(value => value === false ? 'legacy_failed' : 'legacy_returned', () => 'legacy_failed');
+    return await Promise.race([deadline.promise,result]);
+  } finally { clearTimeout(timer); }
+}
+
+async function consumeBatch(inbox,sync,legacy) {
+  const attempted = new Set();
+  let gap = false, failed = false;
   for (const [room, data] of Object.entries(sync.rooms?.join || {})) {
     const timeline = data.timeline;
     if (room === ROOM && timeline?.limited) {
@@ -117,20 +154,22 @@ async function consume(inbox, sync, legacy) {
       if (route.reject) {
         inbox.note(route.reject,event.event_id);
       } else if (route === 'legacy') {
-        if (!inbox.claimLegacy(event.event_id,room)) continue;
-        try {
-          if (await legacy(event) === false) throw Error('declined');
-        } catch {
-          inbox.legacyFailed(event.event_id,room);
-          throw Error(room === ROOM ? 'legacy handler failed, reservation held' : 'legacy handler failed, replay eligible');
-        }
-        inbox.note('legacy_returned',event.event_id);
+        const id = event.event_id;
+        if (attempted.has(id)) continue;
+        const attempt = inbox.claimLegacy(id,room);
+        if (!attempt) continue;
+        attempted.add(id);
+        const outcome = await runLegacy(legacy,event);
+        if (outcome !== 'legacy_returned') failed = true;
+        if (outcome === 'legacy_failed') inbox.legacyFailed(id,room,attempt);
+        else inbox.note(outcome,id);
       } else {
         inbox.reserve(route.event_id,route,'pending');
       }
     }
   }
   if (gap) throw Error('incomplete Agent Tasks timeline');
+  if (failed) throw Error('legacy handler failed, inspect audit before advancing');
 }
 
 async function sendBounded(notify, message, output, timeoutMs) {

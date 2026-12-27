@@ -58,6 +58,18 @@ class FixtureTransport extends StdioServerTransport {
   }
 }
 
+function reportLock(err) {
+  if (![5,6].includes(err?.errcode & 255)) return;
+  // The locked queue cannot record its own failure. Leave a sticky marker
+  // without waiting for stderr, which could itself be a stalled pipe.
+  try {
+    require('node:fs').writeFileSync(require('node:path').join(dir,'database-locked.flag'),
+      'database_locked\n',{flag:'wx',flush:true});
+  } catch (error) {
+    if (error.code !== 'EEXIST') process.exitCode = 1;
+  }
+}
+
 async function run() {
   if (SUPPORTED_PROTOCOL_VERSIONS.some(v => v > '2025-11-25')) throw Error('untested MCP version');
   const inbox = new Inbox(dir);
@@ -85,7 +97,8 @@ async function run() {
     try {
       await deliver(inbox, msg => server.notification(msg), {output});
       if (!closed) timer = setTimeout(drain,50);
-    } catch {
+    } catch (err) {
+      reportLock(err);
       if (!closed) {
         // Do not wait for a blocked OS write to drain or log to another pipe.
         output.destroy();
@@ -101,4 +114,4 @@ async function run() {
   };
   await server.connect(new FixtureTransport(process.stdin,output));
 }
-run().catch(() => { console.error('Offline channel unavailable'); process.exitCode = 1; });
+run().catch(err => { reportLock(err); console.error('Offline channel unavailable'); process.exitCode = 1; });
