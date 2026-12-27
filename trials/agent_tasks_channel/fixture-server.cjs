@@ -3,14 +3,60 @@
 const [mode, dir, ...rest] = process.argv.slice(2);
 if (mode !== '--offline-fixture' || !dir || rest.length ||
     !process.permission || process.permission.has('net') ||
-    process.permission.has('child') || !require('node:path').basename(dir).startsWith('hearth-test-')) {
+    process.permission.has('child') || !isolatedNetwork() ||
+    !require('node:path').basename(dir).startsWith('hearth-test-')) {
   console.error('Hearth Agent Tasks channel disabled');
   process.exit(0);
+}
+function isolatedNetwork() {
+  // Older Node releases do not implement --allow-net. Require a Linux
+  // namespace with only loopback for the WSL offline test in that case.
+  if (process.allowedNodeEnvironmentFlags.has('--allow-net')) return true;
+  if (process.platform !== 'linux') return false;
+  try {
+    const devices = require('node:fs').readFileSync('/proc/net/dev','utf8').trim().split('\n').slice(2);
+    return devices.length === 1 && /^\s*lo:/.test(devices[0]);
+  } catch { return false; }
 }
 const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { SUPPORTED_PROTOCOL_VERSIONS } = require('@modelcontextprotocol/sdk/types.js');
 const { Inbox, deliver } = require('./inbox.cjs');
+
+// Windows process.stdout.write can block the JS timer. Use libuv's file
+// workers for fd 1 and force the SDK to wait for drain on every frame.
+const {write} = require('node:fs');
+const {Writable} = require('node:stream');
+const output = new Writable({
+  highWaterMark:1,
+  write(chunk, encoding, done) {
+    let offset = 0;
+    function next() {
+      if (output.destroyed) return done(Error('closed'));
+      write(1,chunk,offset,chunk.length-offset,null,(err,n) => {
+        if (err?.code === 'EAGAIN') return setTimeout(next,10);
+        if (err || !n) return done(err || Error('short write'));
+        offset += n;
+        if (offset === chunk.length) done();
+        else next();
+      });
+    }
+    next();
+  }
+});
+
+class FixtureTransport extends StdioServerTransport {
+  async start() {
+    const receive = this.onmessage;
+    this.onmessage = message => {
+      if (message.method === 'initialize' && message.params?.clientInfo?.name !== 'fixture') {
+        return void this.close().then(() => process.exit(0));
+      }
+      receive(message);
+    };
+    await super.start();
+  }
+}
 
 async function run() {
   if (SUPPORTED_PROTOCOL_VERSIONS.some(v => v > '2025-11-25')) throw Error('untested MCP version');
@@ -32,18 +78,20 @@ async function run() {
       void server.close();
     }
   }
-  process.stdout.on('error',pipeFailed);
-  process.stdout.once('close',pipeFailed);
+  output.on('error',pipeFailed);
+  output.once('close',pipeFailed);
   async function drain() {
     if (closed) return;
     try {
-      await deliver(inbox, msg => server.notification(msg), {output:process.stdout});
+      await deliver(inbox, msg => server.notification(msg), {output});
       if (!closed) timer = setTimeout(drain,50);
     } catch {
       if (!closed) {
-        console.error('Channel delivery held for inspection');
-        process.stdout.destroy();
-        await server.close();
+        // Do not wait for a blocked OS write to drain or log to another pipe.
+        output.destroy();
+        inbox.close();
+        // Normal exit can wait for libuv's blocked writer. Stop only this fixture.
+        process.kill(process.pid,'SIGKILL');
       }
     }
   }
@@ -51,6 +99,6 @@ async function run() {
     if (server.getClientVersion()?.name !== 'fixture') return server.close();
     return drain();
   };
-  await server.connect(new StdioServerTransport());
+  await server.connect(new FixtureTransport(process.stdin,output));
 }
 run().catch(() => { console.error('Offline channel unavailable'); process.exitCode = 1; });

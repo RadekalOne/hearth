@@ -7,6 +7,10 @@ const TARGET = '@claude:hearth.test';
 const senders = new Set(['@rad:hearth.test','@codex:hearth.test']);
 const eventID = id => typeof id === 'string' && /^\$[A-Za-z0-9_-]{1,128}$/.test(id);
 
+// Older rooms can have standard base64 IDs or a server suffix.
+const legacyID = id => typeof id === 'string' && id.length <= 255 &&
+  /^\$[A-Za-z0-9_+\/=-]+(?::[a-zA-Z0-9.:\[\]-]+)?$/.test(id);
+
 function classify(room, ev) {
   if (!ev || ev.type !== 'm.room.message' || ev.sender === TARGET) return 'ignore';
   const c = ev.content;
@@ -14,8 +18,9 @@ function classify(room, ev) {
   const ids = c['m.mentions']?.user_ids;
   const addressed = Array.isArray(ids) && ids.every(x => typeof x === 'string') && ids.includes(TARGET);
   const legacy = addressed || /@claude\b/i.test(c.body) ? 'legacy' : 'ignore';
-  if (room !== ROOM) return legacy === 'legacy' && !eventID(ev.event_id)
+  if (room !== ROOM) return legacy === 'legacy' && !legacyID(ev.event_id)
     ? {reject:'event_id'} : legacy;
+  if (legacy === 'ignore' && !/^\s*\[REVIEW\](?=\s|$)/.test(c.body)) return 'ignore';
   if (!eventID(ev.event_id)) return {reject:'event_id'};
   if (ev.room_id !== undefined && ev.room_id !== room) return {reject:'room_id'};
   if (ev.unsigned?.redacted_because || c['m.new_content']) return {reject:'edited_or_redacted'};
@@ -63,6 +68,20 @@ class Inbox {
     return this.db.prepare('INSERT INTO events VALUES(?,?,?) ON CONFLICT(id) DO NOTHING')
       .run(id,JSON.stringify(meta),state).changes === 1;
   }
+  claimLegacy(id,room) {
+    if (this.reserve(id,{},'legacy')) return true;
+    if (room === ROOM) return false;
+    // Only a reported failure in this same non-trial room permits another attempt.
+    return this.db.prepare("UPDATE events SET meta='{}' WHERE id=? AND state='legacy' AND meta=?")
+      .run(id,JSON.stringify({retryRoom:room})).changes === 1;
+  }
+  legacyFailed(id,room) {
+    this.note('legacy_failed',id);
+    if (room !== ROOM) {
+      this.db.prepare("UPDATE events SET meta=? WHERE id=? AND state='legacy'")
+        .run(JSON.stringify({retryRoom:room}),id);
+    }
+  }
   state(id) {
     return this.db.prepare('SELECT state FROM events WHERE id=?').get(id)?.state;
   }
@@ -83,7 +102,7 @@ class Inbox {
 
 // Rehearse the routing decision BEFORE the existing notifier's --exec branch.
 // legacy is an injected test spy, never a subprocess. Storage failures propagate.
-function consume(inbox, sync, legacy) {
+async function consume(inbox, sync, legacy) {
   let gap = false;
   for (const [room, data] of Object.entries(sync.rooms?.join || {})) {
     const timeline = data.timeline;
@@ -98,12 +117,12 @@ function consume(inbox, sync, legacy) {
       if (route.reject) {
         inbox.note(route.reject,event.event_id);
       } else if (route === 'legacy') {
-        if (!inbox.reserve(event.event_id,{},'legacy')) continue;
+        if (!inbox.claimLegacy(event.event_id,room)) continue;
         try {
-          if (legacy(event) === false) throw Error('declined');
+          if (await legacy(event) === false) throw Error('declined');
         } catch {
-          inbox.note('legacy_failed',event.event_id);
-          throw Error('legacy handler failed, reservation held');
+          inbox.legacyFailed(event.event_id,room);
+          throw Error(room === ROOM ? 'legacy handler failed, reservation held' : 'legacy handler failed, replay eligible');
         }
         inbox.note('legacy_returned',event.event_id);
       } else {
@@ -135,11 +154,13 @@ async function deliver(inbox, notify, {output,timeoutMs=2000}={}) {
   for (; count < 16; count++) {
     const row = inbox.take();
     if (!row) break;
-    const meta = JSON.parse(row.meta);
-    if (!eventID(row.id) || row.id !== meta.event_id || meta.room_id !== ROOM ||
+    let meta;
+    try { meta = JSON.parse(row.meta); } catch { meta = null; }
+    if (!meta || !eventID(row.id) || row.id !== meta.event_id || meta.room_id !== ROOM ||
         !senders.has(meta.sender) || Object.keys(meta).some(k =>
           !['room_id','event_id','sender','thread_root','reply_to'].includes(k)) ||
         ['thread_root','reply_to'].some(k => k in meta && !eventID(meta[k]))) {
+      inbox.note('invalid_queue_entry',row.id);
       throw Error('invalid queue entry');
     }
     const message = {method:'notifications/claude/channel',params:{
