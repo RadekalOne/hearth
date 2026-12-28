@@ -1,13 +1,13 @@
 {
   "assignment.py": "18831b4fe3febfc42788450f18182533947b980e68cf8006bdd7d1d0c698b0ba",
-  "connector.py": "876a638a0329f83c4eb72596b29b7388f101b2aa736a9bea570e743240779dec",
+  "connector.py": "319e11a0d28257432152eb4b985ae98016e0cc84917b3ce543e8fe43c5a81380",
   "dispatch_once.py": "54af5a667075b076ec4a25105a77b70ce7737fe3854fb4886640369cd4ea61ac",
   "freeze.py": "1bdf4ad4941fea3ef9a4ef1bcc930c36fb36bddea95980cd949437dd24a68a69",
   "hosted-prompt.txt": "bcceb58a17b0ffc942a044fc4b074bf7115a386674660a4d2096436f83e02a01",
   "librarian.py": "c6e4a14b0e40673a3c7ffdc913ae38670f5185b2cf920c012c51629aec6772bc",
   "offline-environment.json": "b975a0fabb9e5cbf8f817d864e8e38383ee0f7ac182bf75be6a48db9c9d1f6c2",
-  "protocol.md": "a7fa5b7d74717c80431eeaf1083ede6bce6de6df1c53c077348c534e857c7248",
-  "series.py": "76893794446abb4844c2a10102d189c29d12b2937a200a0e63cab3b44fcfb935",
+  "protocol.md": "36c77683ad4c781a1a4a60615a408fc25746ab4a3f965e0d64cefe70c4c43df5",
+  "series.py": "483175d2455e1997dc2abfdbe0b1e3e1f18da30377cd0a1ea62bf3da2e8d9402",
   "supervised.py": "d794ea4d3f42fd461123de1c9bee5464a2e0bb44bf639dcf89370ea9e0e8a7af",
   "test_assignment.py": "66bbdaa3cf45c42c7ef4a5fce171c9415c2ed8efe6e093d5e40b8563b355b4fd",
   "test_connector.py": "cb9ad903f8c58873d2adca99fa2f20250cf8908d281a6e31aaeebb9ba3f7db04",
@@ -15,9 +15,9 @@
   "test_freeze.py": "139e8e41c3b5cb9a835ebfc3b0c7603c2fe2c0b7ffa7f0e27f2f1e1ec44e694c",
   "test_grading.py": "f24d1f67e9d49a74c0fbb2ce2d5e04c8b6f3d03e3ea8949343b05da9a718aeb0",
   "test_https.py": "4be6ad3ba53d652871e2691738ddc0528ec772c5741e55e13d0ad26775312b8d",
-  "test_series.py": "13a0e3925bb853946c9bb56d6936059e0e26fe8f12c84f699f7d9894e146d9f6",
+  "test_series.py": "ec84d5e65dd01df368c513e26d2515f166b855ab6cb5bb0ee837519415b528a8",
   "test_tls.py": "101f74c8eee53ed054aa95de6c393b09d73c1361cb034b45a22fcc8ec58ee2d0",
-  "trial-profile.json": "00b4a3eaf9c37551e33d2bb73935a1200ab8ea28521d6d5c4301f8976d655360",
+  "trial-profile.json": "70a7d22a7599b643f9763ca4d948e96b874019456e5fed3bf10b756061739a53",
   "trial_https.py": "1d4c578bbb3db104e4932bc1b5cc81394998f746414ecb35992d3657c7e64e89",
   "work.py": "754d119852b136105a8341fd06bbd34e126b2a53a1576318eea2a52127b82128"
 }

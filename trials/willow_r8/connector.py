@@ -297,7 +297,7 @@ class Trial:
         # include SQLite text, paths or user arguments in the tool result.
         try:
             yield
-        except sqlite3.OperationalError:
+        except sqlite3.DatabaseError:
             self.audit("store_error", tool)
             raise Denied from None
 

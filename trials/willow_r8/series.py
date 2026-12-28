@@ -291,8 +291,14 @@ class Series:
             loop = asyncio.get_running_loop()
             end = loop.time() + DENIAL_READ_LIMIT
             async with asyncio.timeout_at(end):
+                fragments = 0
                 while True:
-                    part = await receive()
+                    try:
+                        part = await receive()
+                    except Exception:
+                        # A transport can raise more than OSError. Never forward
+                        # its message. Cancellation still propagates via finally.
+                        return False
                     if loop.time() >= end:
                         raise TimeoutError
                     if part["type"] != "http.request" or len(data)+len(part.get("body",b"")) > 16384:
@@ -300,11 +306,17 @@ class Series:
                     data.extend(part.get("body",b""))
                     if not part.get("more_body"):
                         break
+                    fragments += 1
+                    if fragments % 16 == 0:
+                        # Give the deadline watcher a turn even if receive()
+                        # keeps returning buffered or empty fragments.
+                        await asyncio.sleep(0)
             rpc = json.loads(data,object_pairs_hook=unique_fields)
             if (rpc["jsonrpc"] == "2.0" and rpc["method"] in (
                     "resources/list", "resources/templates/list", "prompts/list",
                     "tools/list", "ping", "notifications/initialized",
                     "initialize", "server/discover", "notifications/cancelled")):
+                label = None
                 self._safety_record("denied_protocol",rpc["method"])
                 return True
             params = rpc["params"]
@@ -323,8 +335,12 @@ class Series:
                     self._safety_record("late_closeout_denied")
         except (KeyError, TypeError, ValueError, RecursionError, OSError):
             pass
-        self.denied_calls.append(label)
-        self._safety_record("denied",label)
+        finally:
+            # The outer edge releases its in-flight guard on every exit.
+            # Account for an interrupted call before finish can grade it.
+            if label is not None:
+                self.denied_calls.append(label)
+                self._safety_record("denied",label)
         return False
 
     async def edge(self, scope, receive, send):

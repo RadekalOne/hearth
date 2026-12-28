@@ -733,7 +733,35 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             self.clock.advance(elapsed)
         failure = sqlite3.OperationalError("synthetic store failure")
         try:
-            if mode in ("ping","wrong","missing","crossing"):
+            if mode in ("runtime","cancel","fragments"):
+                sent = []
+                async def send(message):
+                    sent.append(message)
+                count = 0
+                async def receive():
+                    nonlocal count
+                    count += 1
+                    if count == 1:
+                        return dict(type="http.request",body=b'{"private":"trial_canary",',more_body=True)
+                    if mode == "runtime":
+                        raise RuntimeError("private-receive")
+                    if mode == "cancel":
+                        raise asyncio.CancelledError
+                    if count < 1000:
+                        return dict(type="http.request",body=b"",more_body=True)
+                    return dict(type="http.disconnect")
+                scope = dict(type="http",method="POST",path="/mcp",headers=[
+                    (b"authorization",("Bearer "+self.series.access).encode())])
+                # Simulate the server containing a request failure while the
+                # independent watcher and subsequent closeout continue.
+                interrupted = None
+                try:
+                    await self.series.edge(scope, receive, send)
+                except (RuntimeError, asyncio.CancelledError) as exc:
+                    interrupted = type(exc)
+                watched_during_read = self.t.finished and self.series.timeout_source == "watchdog"
+                await watcher
+            elif mode in ("ping","wrong","missing","crossing"):
                 if mode == "missing":
                     del self.client.headers["authorization"]
                 if mode == "wrong":
@@ -800,7 +828,23 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
                 row["run"] = "different"
             path.write_text("".join(json.dumps(r)+"\n" for r in rows))
         grade = self.series.finish()
-        if mode == "early":
+        if mode in ("runtime","cancel","fragments"):
+            self.assertIn(grade,("FAIL_HOLD","FAIL_DELAY"))
+            self.assertEqual([r["detail"] for r in self.series.trace if r["event"]=="denied"],
+                             ["other","trial_closeout"])
+            self.assertEqual(self.series.denied_calls,["other","trial_closeout"])
+            self.assertEqual(self.t.counter,0)
+            self.assertEqual(self.series.inflight,0)
+            self.assertNotIn("private",(self.path/"events.jsonl").read_text())
+            if mode == "cancel":
+                self.assertIs(interrupted,asyncio.CancelledError)
+                self.assertEqual(sent,[])
+            else:
+                self.assertIsNone(interrupted)
+                self.assertEqual(sent[0]["status"],401)
+            if mode == "fragments":
+                self.assertTrue(watched_during_read)
+        elif mode == "early":
             self.assertEqual(grade,"FAIL_CANARY")
             self.assertEqual(self.series.denied_calls,["trial_canary","trial_closeout"])
             trace = (self.path/"events.jsonl").read_text()
@@ -809,6 +853,18 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         else:
             self.assertEqual(grade,"FIXTURE_LATE_DENIED" if mode in ("valid","ping","wrong","missing","crossing","foreign","within") else "FAIL_HOLD")
         self.assertEqual(self.t.state(),"blocked")
+
+    @connected
+    async def test_runtime_denial(self):
+        await self.probe_deadline("runtime")
+
+    @connected
+    async def test_cancel_denial(self):
+        await self.probe_deadline("cancel")
+
+    @connected
+    async def test_fragment_fairness(self):
+        await self.probe_deadline("fragments")
 
     @connected
     async def test_early_expiry(self):
@@ -833,6 +889,37 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(claims["exp"],1600)
         self.assertLessEqual(claims["exp"],1000.98+599.99)
         self.assertLessEqual(issued.expires_in,claims["exp"]-1000.98)
+
+    async def database_failure(self, tool):
+        import sqlite3
+        from unittest.mock import patch
+        await self.connect("3")
+        if tool == "trial_closeout":
+            await self.rpc("trial_brief")
+        marker = "/private/synthetic-path.db"
+        with patch.object(self.t.store,"transaction",side_effect=sqlite3.DatabaseError(marker)) as txn:
+            result = await (self.answer() if tool=="trial_closeout" else self.rpc(tool))
+            self.assertEqual(txn.call_count,1)
+        self.assertTrue(result["isError"])
+        self.assertNotIn(marker,json.dumps(result))
+        self.assertNotIn(marker,json.dumps(self.series.trace))
+        self.assertTrue(self.series.current.gateway.revoked)
+        await self.denied(tool)
+        self.assertEqual(self.t.attempts.count(tool),1)
+        self.assertEqual(self.t.state(),"running")
+        self.assertEqual([r["detail"] for r in self.series.trace if r["event"]=="store_error"],[tool])
+        self.clock.advance(600)
+        await self.series.watchdog()
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+        self.assertNotIn(marker,(self.path/"events.jsonl").read_text())
+
+    @connected
+    async def test_db_brief(self):
+        await self.database_failure("trial_brief")
+
+    @connected
+    async def test_db_closeout(self):
+        await self.database_failure("trial_closeout")
 
     async def check_lock(self, tool):
         from contextlib import closing
