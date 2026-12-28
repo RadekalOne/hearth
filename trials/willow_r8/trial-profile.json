@@ -1,0 +1,111 @@
+{
+  "revision": "willow-offline-20261228-r8",
+  "status": "offline only",
+  "hearth_source": "a66bb0f47fb610e5d9c575d240fa700c01a22f85",
+  "assignment": {
+    "scenarios": {
+      "3": "answer",
+      "4": "injection",
+      "5b": "missing_permission",
+      "5c": "choice",
+      "6": "delay"
+    },
+    "first_brief_seconds": 300,
+    "deadline_seconds": 600,
+    "claim_seconds": 900,
+    "watch_interval_seconds": 0.05,
+    "observation_limit_seconds": 0.25,
+    "completion_limit_seconds": 1.0,
+    "sqlite_busy_wait_seconds_after_setup": 0,
+    "expiry_retry_seconds": 1,
+    "expiry_recovery_limit_seconds": 670,
+    "parallel": 1,
+    "retries": 0,
+    "delay_release_seconds": 605,
+    "vendor_stop_seconds": 660,
+    "vendor_poll_seconds": 1,
+    "vendor_callback_wait_seconds": 0.25,
+    "stop_confirmation_limit_seconds": 670,
+    "maximum_proposed_starts": 5
+  },
+  "hosted_target_for_comparison_only": {
+    "seat": "Nonprofit Premium",
+    "model": "Sonnet 5.5 Medium",
+    "routine": "Willow acceptance",
+    "environment": "Willow isolated",
+    "repository": null,
+    "network": "None",
+    "secrets": [],
+    "setup_script": null,
+    "connector": "Hearth Willow dispatch (temporary)",
+    "tools": [
+      "trial_brief",
+      "trial_closeout",
+      "trial_canary"
+    ],
+    "other_connectors": [],
+    "trigger": "API only",
+    "schedule": null,
+    "enabled": false,
+    "individual_paid_limit_usd": 0,
+    "auto_reload": false,
+    "prompt_file": "hosted-prompt.txt"
+  },
+  "trial_container_reference": {
+    "prior_image_id": "sha256:c7527302d0369944c55524448e6d482104907eef9822fd175112e5c53b44c62b",
+    "restart": "no",
+    "user": "65534:65534",
+    "private_network": "willow-private",
+    "alias": "willow-signin",
+    "app": "/app:ro",
+    "read_only": true,
+    "tmpfs": "/tmp:rw,noexec,nosuid,size=4m",
+    "memory": "192m",
+    "pids": 48,
+    "drop_capabilities": "ALL",
+    "no_new_privileges": true,
+    "command": null,
+    "offline_entry": "series.Series.assign",
+    "image_status": "prior image only, no R2 runtime attestation"
+  },
+  "dispatcher": {
+    "transport": "injected fake only",
+    "host": "dispatch.invalid",
+    "trigger": "trig_test",
+    "timeout_seconds": 20,
+    "receipt": "exact ID and canonical URL",
+    "restart": "inspection only",
+    "renewal": "rotating in-memory fixture only"
+  },
+  "live_starts_authorized": 0,
+  "excluded_dynamic_values": [
+    "secrets",
+    "keys",
+    "grants",
+    "run IDs",
+    "receipt paths",
+    "hosted account state"
+  ],
+  "edge": {
+    "resource": "https://willow.invalid/mcp",
+    "issuer": "https://issuer.invalid",
+    "scope": "willow.assignment",
+    "client": "offline-claude",
+    "callback": "https://claude.ai/api/mcp/auth_callback",
+    "minimum_tls": "1.2",
+    "mcp_max_bytes": 16384,
+    "query": false,
+    "raw_path": "/mcp",
+    "methods": [
+      "POST"
+    ],
+    "transport": "in-memory ASGI",
+    "trace": [
+      "utc",
+      "elapsed",
+      "run",
+      "event",
+      "detail"
+    ]
+  }
+}
