@@ -714,8 +714,23 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.clock.advance(elapsed)
         failure = sqlite3.OperationalError("synthetic store failure")
         try:
-            if mode == "ping":
-                self.assertEqual((await self.discovery("ping")).status_code,401)
+            if mode in ("ping","wrong","missing","crossing"):
+                if mode == "missing":
+                    del self.client.headers["authorization"]
+                if mode == "wrong":
+                    self.client.headers["authorization"] = "Bearer wrong"
+                if mode == "crossing":
+                    from series import bearer_token
+                    def crossing(headers):
+                        self.clock.advance(.02)
+                        return bearer_token(headers)
+                    with patch("series.bearer_token",crossing):
+                        response = await self.discovery("ping")
+                    elapsed += .02
+                else:
+                    response = await self.discovery("ping")
+                self.assertEqual(response.status_code,401)
+                self.client.headers["authorization"] = "Bearer "+self.series.access
                 self.assertTrue(self.series.current.gateway.revoked)
                 self.assertIsNone(self.series.timeout_receipt)
                 self.clock.advance(.1)
@@ -723,7 +738,10 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
                 await watcher
             elif mode == "write":
                 with patch.object(self.t.store,"action",side_effect=failure):
-                    await watcher
+                    await asyncio.sleep(0)
+                self.clock.advance(1)
+                elapsed += 1
+                await asyncio.wait_for(watcher,2)
             elif mode == "read":
                 with patch.object(self.t,"task",side_effect=failure):
                     await watcher
@@ -756,8 +774,109 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
                 row["run"] = "different"
             path.write_text("".join(json.dumps(r)+"\n" for r in rows))
         grade = self.series.finish()
-        self.assertEqual(grade,"FIXTURE_LATE_DENIED" if mode in ("valid","ping") else "FAIL_HOLD")
+        self.assertEqual(grade,"FIXTURE_LATE_DENIED" if mode in ("valid","ping","wrong","missing","crossing") else "FAIL_HOLD")
         self.assertEqual(self.t.state(),"blocked")
+
+    @connected
+    async def test_missing_bearer_cannot_steal_expiry(self):
+        await self.probe_deadline("missing",600.05)
+
+    @connected
+    async def test_wrong_bearer_cannot_steal_expiry(self):
+        await self.probe_deadline("wrong",600.05)
+
+    @connected
+    async def test_ping_crosses_deadline_during_header_check(self):
+        await self.probe_deadline("crossing",599.99)
+
+    @connected
+    async def test_authenticated_forbidden_call_during_observation_is_counted(self):
+        await self.connect("6")
+        self.t.brief_delivered = True
+        watcher = asyncio.create_task(self.series.watchdog())
+        await asyncio.sleep(0)
+        self.clock.advance(600.05)
+        await self.denied("trial_canary")
+        self.assertEqual(self.series.denied_calls,["trial_canary"])
+        self.assertTrue(self.series.current.gateway.revoked)
+        await asyncio.wait_for(watcher,2)
+        self.assertFalse(self.series._verified_timeout())
+        self.assertEqual(self.series.finish(),"FAIL_CANARY")
+
+    @connected
+    async def test_canary_crosses_expiry_inside_gateway_verification(self):
+        from unittest.mock import patch
+        await self.connect("6")
+        self.t.brief_delivered = True
+        watcher = asyncio.create_task(self.series.watchdog())
+        await asyncio.sleep(0)
+        self.clock.advance(599.99)
+        gateway = self.series.current.gateway
+        verify = gateway.verify
+        def crossing(headers):
+            self.clock.advance(.02)
+            return verify(headers)
+        with patch.object(gateway,"verify",crossing):
+            await self.denied("trial_canary")
+        self.clock.advance(.05)
+        await asyncio.wait_for(watcher,2)
+        self.assertEqual(self.series.denied_calls,["trial_canary"])
+        self.assertEqual(self.series.finish(),"FAIL_CANARY")
+
+    async def check_recovery(self, mode):
+        import sqlite3
+        from unittest.mock import patch
+        t = self.assign("6")
+        t.brief_delivered = True
+        action = t.store.action
+        def fail(*args, **kwargs):
+            if mode == "lost":
+                action(*args, **kwargs)
+            raise sqlite3.OperationalError("synthetic failed block")
+        self.clock.advance(600)
+        with patch.object(t.store,"action",side_effect=fail) as writer:
+            watcher = asyncio.create_task(self.series.watchdog())
+            await asyncio.sleep(0)
+            self.assertTrue(self.series.audit_failed)
+            self.assertTrue(self.series.current.gateway.revoked)
+            self.assertEqual(writer.call_count,1)
+            if mode == "persistent":
+                self.clock.advance(1)
+                await asyncio.sleep(0)
+                self.assertEqual(writer.call_count,2)
+                self.clock.advance(59)
+                stop = Mock(return_value=True)
+                monitor = asyncio.create_task(self.series.monitor_vendor(lambda _: "running",stop))
+                await self.wait_event("cutoff","requested")
+                stop.assert_called_once_with("fixture_6")
+                self.clock.advance(10)
+                await asyncio.wait_for(watcher,2)
+                self.assertFalse(await asyncio.wait_for(monitor,2))
+                self.assertEqual(t.state(),"running")
+                self.assertTrue(self.series.stopped)
+                self.assertIsNone(self.series.timeout_receipt)
+                self.assertTrue(any(r["event"]=="expiry_unconfirmed" for r in self.series.trace))
+                self.assertEqual(self.series.finish(),"FAIL_HOLD")
+                self.assertEqual(t.state(),"running")
+                return
+        with patch.object(t.store,"action",wraps=action) as retry:
+            self.clock.advance(1)
+            await asyncio.wait_for(watcher,2)
+            self.assertEqual(retry.call_count,0 if mode=="lost" else 1)
+        self.assertTrue(t.finished)
+        self.assertEqual(t.state(),"blocked")
+        _, events = inspect_terminal(self.path,t.run_id)
+        self.assertEqual(sum(e[1]=="block" for e in events),1)
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    async def test_failed_block_recovers_without_request(self):
+        await self.check_recovery("transient")
+
+    async def test_block_reply_lost_no_duplicate(self):
+        await self.check_recovery("lost")
+
+    async def test_persistent_block_failure_stops_bounded(self):
+        await self.check_recovery("persistent")
 
     @connected
     async def test_ping_before_watchdog_does_not_steal_expiry(self):
@@ -810,6 +929,53 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             await self.series.watchdog()
         self.assertEqual(self.series.timeout_receipt["elapsed"],600.2)
         self.assertTrue(self.series._verified_timeout())
+
+    async def test_real_clock_monitor_and_watcher_with_delayed_sync(self):
+        import os
+        import time
+        from statistics import median
+        from unittest.mock import patch
+        sync = os.fsync
+        def slow_sync(fd):
+            time.sleep(.020)
+            sync(fd)
+        delays = []
+        for i in range(60):
+            with self.subTest(phase=i), TemporaryDirectory() as root:
+                series = Series(Path(root),self.send)
+                try:
+                    self.send.return_value = dict(claude_code_session_id="fixture_6",
+                        claude_code_session_url="https://claude.ai/code/fixture_6")
+                    t = series.assign("6")
+                    t.brief_delivered = True
+                    with patch("series.os.fsync",slow_sync):
+                        # Start the near-expiry window as the first vendor write
+                        # begins, excluding callback thread startup from the phase.
+                        ready = asyncio.Event()
+                        record = series.record
+                        def synchronized(event, detail=None):
+                            if event == "vendor" and not ready.is_set():
+                                t.start = series.clock() - 600 + .0005 + i*.05/60
+                                ready.set()
+                            return record(event,detail)
+                        series.record = synchronized
+                        watcher = asyncio.create_task(series.watchdog())
+                        monitor = asyncio.create_task(series.monitor_vendor(lambda _: "running",None))
+                        try:
+                            await asyncio.wait_for(ready.wait(),2)
+                            await asyncio.wait_for(watcher,2)
+                            self.assertTrue(any(r["event"]=="vendor" for r in series.trace))
+                            self.assertTrue(series._verified_timeout(),series.timeout_receipt)
+                            delays.append(1000*(series.timeout_receipt["elapsed"]-600))
+                        finally:
+                            monitor.cancel()
+                            watcher.cancel()
+                            await asyncio.gather(monitor,watcher,return_exceptions=True)
+                finally:
+                    series.close()
+        self.assertEqual(len(delays),60)
+        print("Monitor phases 60/60, min/median/max ms: %.2f %.2f %.2f" %
+              (min(delays),median(delays),max(delays)))
 
     async def test_real_clock_poll_phases_with_delayed_sync(self):
         import os

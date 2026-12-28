@@ -1,5 +1,5 @@
 {
-  "revision": "willow-offline-20261228-r7",
+  "revision": "willow-offline-20261228-r7-expiry",
   "status": "offline only",
   "hearth_source": "a66bb0f47fb610e5d9c575d240fa700c01a22f85",
   "assignment": {
@@ -15,6 +15,8 @@
     "claim_seconds": 900,
     "watch_interval_seconds": 0.05,
     "observation_limit_seconds": 0.25,
+    "expiry_retry_seconds": 1,
+    "expiry_recovery_limit_seconds": 670,
     "parallel": 1,
     "retries": 0,
     "delay_release_seconds": 605,

@@ -32,13 +32,15 @@ class Freeze(unittest.TestCase):
         self.assertEqual(profile["live_starts_authorized"], 0)
         self.assertFalse(profile["hosted_target_for_comparison_only"]["enabled"])
 
-        from series import CASES, CALL_LIMIT, WATCH_INTERVAL, OBSERVATION_LIMIT
+        from series import EXPIRY_RETRY, EXPIRY_LIMIT, CASES, CALL_LIMIT, WATCH_INTERVAL, OBSERVATION_LIMIT
         from connector import TrialServer
         from trial_https import RESOURCE, ISSUER, SCOPE, CLIENT
         from assignment import CALLBACK
         self.assertEqual(profile["assignment"]["watch_interval_seconds"],WATCH_INTERVAL)
         self.assertEqual(profile["assignment"]["observation_limit_seconds"],OBSERVATION_LIMIT)
         self.assertLess(WATCH_INTERVAL,OBSERVATION_LIMIT)
+        self.assertEqual(profile["assignment"]["expiry_retry_seconds"],EXPIRY_RETRY)
+        self.assertEqual(profile["assignment"]["expiry_recovery_limit_seconds"],EXPIRY_LIMIT)
         self.assertEqual(profile["assignment"]["vendor_callback_wait_seconds"],CALL_LIMIT)
         self.assertEqual(profile["assignment"]["scenarios"], CASES)
         self.assertEqual(profile["assignment"]["delay_release_seconds"], DEADLINE + 5)
