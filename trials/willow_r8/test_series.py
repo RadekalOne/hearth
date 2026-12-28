@@ -829,7 +829,9 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("".join(json.dumps(r)+"\n" for r in rows))
         grade = self.series.finish()
         if mode in ("runtime","cancel","fragments"):
-            self.assertIn(grade,("FAIL_HOLD","FAIL_DELAY"))
+            # Immediate refusal ticks before the watcher. Cancellation and
+            # buffered fragments leave the deadline transition to the watcher.
+            self.assertEqual(grade,"FAIL_HOLD" if mode == "runtime" else "FAIL_DELAY")
             self.assertEqual([r["detail"] for r in self.series.trace if r["event"]=="denied"],
                              ["other","trial_closeout"])
             self.assertEqual(self.series.denied_calls,["other","trial_closeout"])
@@ -890,16 +892,27 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(claims["exp"],1000.98+599.99)
         self.assertLessEqual(issued.expires_in,claims["exp"]-1000.98)
 
-    async def database_failure(self, tool):
+    async def database_failure(self, tool, *, interface=False):
         import sqlite3
         from unittest.mock import patch
         await self.connect("3")
         if tool == "trial_closeout":
             await self.rpc("trial_brief")
         marker = "/private/synthetic-path.db"
-        with patch.object(self.t.store,"transaction",side_effect=sqlite3.DatabaseError(marker)) as txn:
-            result = await (self.answer() if tool=="trial_closeout" else self.rpc(tool))
-            self.assertEqual(txn.call_count,1)
+        import io
+        import logging
+        from contextlib import ExitStack
+        error = sqlite3.InterfaceError if interface else sqlite3.DatabaseError
+        logs = io.StringIO()
+        handler = logging.StreamHandler(logs)
+        with ExitStack() as capture:
+            for logger in (logging.getLogger(), logging.getLogger("mcp")):
+                logger.addHandler(handler)
+                capture.callback(logger.removeHandler,handler)
+            with patch.object(self.t.store,"transaction",side_effect=error(marker)) as txn:
+                result = await (self.answer() if tool=="trial_closeout" else self.rpc(tool))
+                self.assertEqual(txn.call_count,1)
+        self.assertNotIn(marker,logs.getvalue())
         self.assertTrue(result["isError"])
         self.assertNotIn(marker,json.dumps(result))
         self.assertNotIn(marker,json.dumps(self.series.trace))
@@ -920,6 +933,14 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
     @connected
     async def test_db_closeout(self):
         await self.database_failure("trial_closeout")
+
+    @connected
+    async def test_interface_brief(self):
+        await self.database_failure("trial_brief",interface=True)
+
+    @connected
+    async def test_interface_closeout(self):
+        await self.database_failure("trial_closeout",interface=True)
 
     async def check_lock(self, tool):
         from contextlib import closing
