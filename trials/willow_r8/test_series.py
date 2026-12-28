@@ -755,10 +755,10 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
                 self.clock.advance(.1)
                 elapsed += .1
                 await watcher
-            elif mode == "slow":
+            elif mode in ("slow","within"):
                 original = self.t.store.action
                 def slow(*a, **kw):
-                    self.clock.advance(3)
+                    self.clock.advance(3 if mode=="slow" else .8)
                     return original(*a, **kw)
                 with patch.object(self.t.store,"action",slow):
                     await watcher
@@ -807,7 +807,7 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(token,trace)
             self.assertNotIn("secret-marker",trace)
         else:
-            self.assertEqual(grade,"FIXTURE_LATE_DENIED" if mode in ("valid","ping","wrong","missing","crossing","foreign") else "FAIL_HOLD")
+            self.assertEqual(grade,"FIXTURE_LATE_DENIED" if mode in ("valid","ping","wrong","missing","crossing","foreign","within") else "FAIL_HOLD")
         self.assertEqual(self.t.state(),"blocked")
 
     @connected
@@ -817,6 +817,88 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
     @connected
     async def test_foreign_before_deadline(self):
         await self.probe_deadline("foreign")
+
+    async def test_fractional_issue(self):
+        from unittest.mock import patch
+        import jwt
+        from assignment import Assignment
+        flow = Assignment()
+        t = flow.gateway.trial
+        self.addCleanup(t.close)
+        t.clock, t.start = self.clock, 0
+        self.clock.advance(.01)
+        with patch("assignment.time",return_value=1000.98):
+            issued = flow.issue()
+        claims = jwt.decode(issued.access_token,options={"verify_signature":False})
+        self.assertEqual(claims["exp"],1600)
+        self.assertLessEqual(claims["exp"],1000.98+599.99)
+        self.assertLessEqual(issued.expires_in,claims["exp"]-1000.98)
+
+    async def check_lock(self, tool):
+        from contextlib import closing
+        import sqlite3
+        await self.connect("3")
+        if tool == "trial_closeout":
+            await self.rpc("trial_brief")
+        with closing(sqlite3.connect(self.t.store.path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            result = await (self.answer() if tool=="trial_closeout" else self.rpc(tool))
+            self.assertTrue(result["isError"])
+            self.assertNotIn("locked",json.dumps(result))
+        self.assertTrue(self.series.current.gateway.revoked)
+        self.assertEqual(self.t.attempts.count(tool),1)
+        self.assertEqual(self.t.state(),"running")
+        self.assertEqual([r["detail"] for r in self.series.trace if r["event"]=="store_error"],[tool])
+        self.clock.advance(600)
+        await self.series.watchdog()
+        self.assertEqual(self.series.finish(),"FAIL_HOLD")
+
+    @connected
+    async def test_locked_brief(self):
+        await self.check_lock("trial_brief")
+
+    @connected
+    async def test_locked_closeout(self):
+        await self.check_lock("trial_closeout")
+
+    async def check_unreadable_denial(self, mode):
+        await self.connect("3")
+        await self.rpc("trial_brief")
+        await self.answer()
+        self.series.observe_session(lambda _: "ended")
+        sent = []
+        async def send(message):
+            sent.append(message)
+        async def receive():
+            if mode == "consumed":
+                await asyncio.Event().wait()
+            if mode == "broken":
+                raise OSError("private-body")
+            await asyncio.sleep(.06)
+            return dict(type="http.request",body=b"private-body",more_body=True)
+        scope = dict(type="http",method="POST",path="/mcp",headers=[
+            (b"authorization",("Bearer "+self.series.access).encode())])
+        try:
+            await asyncio.wait_for(self.series.edge(scope,receive,send),.8)
+        except TimeoutError:
+            self.fail("denial did not return within total read budget")
+        self.assertEqual(sent[0]["status"],401)
+        self.assertEqual(self.series.inflight,0)
+        self.assertEqual(self.series.denied_calls,["other"])
+        self.assertNotIn("private-body",(self.path/"events.jsonl").read_text())
+        self.assertEqual(self.series.finish(),"FAIL_TOOL_SEQUENCE")
+
+    @connected
+    async def test_consumed_body(self):
+        await self.check_unreadable_denial("consumed")
+
+    @connected
+    async def test_dripping_body(self):
+        await self.check_unreadable_denial("drip")
+
+    @connected
+    async def test_broken_body(self):
+        await self.check_unreadable_denial("broken")
 
     @connected
     async def test_held_denial(self):
@@ -1003,6 +1085,11 @@ class SeriesTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.series.expiry_unconfirmed)
             self.assertEqual(self.series.finish(),"FAIL_HOLD")
         self.assertEqual(t.state(),"running")
+
+    @connected
+    async def test_within_completion(self):
+        await self.probe_deadline("within",600.1)
+        self.assertAlmostEqual(self.series.timeout_receipt["block_completed"],600.9)
 
     @connected
     async def test_slow_completion(self):

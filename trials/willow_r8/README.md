@@ -10,7 +10,7 @@ Use a full Git clone with LF checkout and local history containing the source co
 set -eu
 d=$(mktemp -d)
 python3 -B freeze.py "$d/willow-r8.zip" --reproduce
-python3 -B freeze.py "$d/willow-r8.zip" --verify db1c0a257ec99aac05b0a7ad77073edab9245f97a5ef88df480dca094d9889e7
+python3 -B freeze.py "$d/willow-r8.zip" --verify f33a5b7939f5788059c8f757ee1a12e24b8470746690a332f085ef985616e4bb
 python3 -B -m zipfile -e "$d/willow-r8.zip" "$d/check"
 cd "$d/check"
 python3 -B -m unittest discover
@@ -18,4 +18,4 @@ python3 -B -m unittest discover
 
 The last step needs the test dependencies in offline-environment.json. Keep networking disabled. Reproduction uses the recorded environment inventory and retrieves work.py and librarian.py by pinned Git blob content from local history. It checks all 21 inputs against sha256.json. A fresh --build from the extracted directory instead measures the current interpreter and installed package versions. Those may differ on a review host.
 
-Review series.py, connector.py and test_series.py first. R8 covers early and held denials, watcherless recovery, SQLite contention and the provisional block completion cutoff. Deadline tests use both a virtual clock and seven real-clock phases near expiry with 20 ms added to file sync. Another 60 phases run the watcher alongside the scripted monitor, with 20 ms sync delays and the last fraction of the clock aligned to the first vendor write. These tests shorten the initial wait. To repeat the monitor probe from the extracted package, run python3 -B -m unittest test_series.SeriesTests.test_real_clock_monitor_and_watcher_with_delayed_sync. A separate watcher must observe expiry. Replay proves the local boundary only. The observer and ticket rotation use scripted ports. Historical HTTP errors cannot be attributed from these synthetic examples.
+Review series.py, connector.py and test_series.py first. The review revision bounds denied-body reads, rounds JWT expiry down once, and holds on SQLite tool errors. R8 covers early and held denials, watcherless recovery, SQLite contention and the provisional block completion cutoff. Deadline tests use both a virtual clock and seven real-clock phases near expiry with 20 ms added to file sync. Another 60 phases run the watcher alongside the scripted monitor, with 20 ms sync delays and the last fraction of the clock aligned to the first vendor write. These tests shorten the initial wait. To repeat the monitor probe from the extracted package, run python3 -B -m unittest test_series.SeriesTests.test_real_clock_monitor_and_watcher_with_delayed_sync. A separate watcher must observe expiry. Replay proves the local boundary only. The observer and ticket rotation use scripted ports. Historical HTTP errors cannot be attributed from these synthetic examples.

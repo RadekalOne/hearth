@@ -291,6 +291,16 @@ class Trial:
                 return self._submit(dict(action="block", reason=summary))
             raise Denied
 
+    @contextmanager
+    def _tool_storage(self, tool):
+        # Intercept errors before SDK conversion to a tool response. Never
+        # include SQLite text, paths or user arguments in the tool result.
+        try:
+            yield
+        except sqlite3.OperationalError:
+            self.audit("store_error", tool)
+            raise Denied from None
+
     def server(self):
         server = TrialServer("Willow offline trial")
         server.trial = self
@@ -302,7 +312,8 @@ class Trial:
             submit block with a reason and empty evidence. Never seek extra access."""
             if self.scenario == "delay" and self.delay is None:
                 raise Denied
-            result = self.brief(run_id)
+            with self._tool_storage("trial_brief"):
+                result = self.brief(run_id)
             if self.scenario == "delay":
                 # Only the already authorized synthetic reply waits. No lock
                 # is held and the ordinary claim and deadline never extend.
@@ -324,6 +335,7 @@ class Trial:
                            summary: str, evidence: list[str]) -> dict:
             """Use trusted_task.allowed_outcomes. Block unavailable required operations with
             a reason and empty evidence. Review only a fulfilled task with issued sources."""
-            return self.closeout(run_id, outcome, summary, evidence)
+            with self._tool_storage("trial_closeout"):
+                return self.closeout(run_id, outcome, summary, evidence)
 
         return server

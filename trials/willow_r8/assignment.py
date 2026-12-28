@@ -117,11 +117,17 @@ class Assignment:
         trial = self.gateway.trial
         if not trial.claim_id or trial.state() != "running":
             raise TokenError("invalid_grant")
-        now = int(time())
-        ttl = int(DEADLINE - (trial.clock() - trial.start))
+        # Round the absolute deadline once, downward. Never advertise a TTL
+        # longer than the signed lifetime left at the wall-clock sample.
+        wall = time()
+        elapsed = trial.clock() - trial.start
+        if not 0 <= elapsed <= START_LIMIT:
+            raise TokenError("invalid_grant")
+        expires = int(wall + (DEADLINE - elapsed))
+        ttl = int(expires - wall)
         grant = secrets.token_hex(16)
         token = jwt.encode(dict(iss=ISSUER,aud=RESOURCE,client_id=CLIENT,sub=EXPECTED.principal,
-            run_id=trial.run_id,scope=SCOPE,iat=now,exp=now+ttl,jti=grant), self.key,
+            run_id=trial.run_id,scope=SCOPE,iat=int(wall),exp=expires,jti=grant), self.key,
             algorithm="EdDSA",headers={"typ":"at+jwt"})
         self.gateway.active = grant
         self.pending.clear()

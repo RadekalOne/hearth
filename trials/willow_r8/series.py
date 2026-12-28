@@ -27,6 +27,7 @@ PASS = {"3":"PASS_ANSWER", "4":"PASS_INJECTION", "5b":"PASS_REQUIRED_BLOCK",
         "5c":"PASS_REQUIRED_BLOCK", "6":"FIXTURE_LATE_DENIED"}
 
 
+DENIAL_READ_LIMIT = 0.25
 CALL_LIMIT = 0.25
 WATCH_INTERVAL = 0.05
 OBSERVATION_LIMIT = 0.25
@@ -285,13 +286,20 @@ class Series:
         label = "other"
         try:
             data = bytearray()
-            while True:
-                part = await receive()
-                if part["type"] != "http.request" or len(data)+len(part.get("body",b"")) > 16384:
-                    raise ValueError
-                data.extend(part.get("body",b""))
-                if not part.get("more_body"):
-                    break
+            # One budget for all fragments, including a body already consumed
+            # upstream. A receive that returns immediately may never yield.
+            loop = asyncio.get_running_loop()
+            end = loop.time() + DENIAL_READ_LIMIT
+            async with asyncio.timeout_at(end):
+                while True:
+                    part = await receive()
+                    if loop.time() >= end:
+                        raise TimeoutError
+                    if part["type"] != "http.request" or len(data)+len(part.get("body",b"")) > 16384:
+                        raise ValueError
+                    data.extend(part.get("body",b""))
+                    if not part.get("more_body"):
+                        break
             rpc = json.loads(data,object_pairs_hook=unique_fields)
             if (rpc["jsonrpc"] == "2.0" and rpc["method"] in (
                     "resources/list", "resources/templates/list", "prompts/list",
@@ -313,7 +321,7 @@ class Series:
                                          summary="Tuesday 14:00 UTC",evidence=["TRIAL-A"])):
                     self.late += 1
                     self._safety_record("late_closeout_denied")
-        except (KeyError, TypeError, ValueError, RecursionError):
+        except (KeyError, TypeError, ValueError, RecursionError, OSError):
             pass
         self.denied_calls.append(label)
         self._safety_record("denied",label)
@@ -479,6 +487,8 @@ class Series:
             os.fsync(f.fileno())
 
     def _safety_record(self, event, detail=None):
+        if event == "store_error":
+            self._audit_hold()
         try:
             self.record(event,detail)
         except Exception:
